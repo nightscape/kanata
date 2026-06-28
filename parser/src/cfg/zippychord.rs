@@ -627,8 +627,7 @@ mod inner {
                         ),
                         None => {
                             let list = config_value.list(s.vars()).expect("not atom, so list");
-                            if list.len() != 2
-                                || list[0].atom(s.vars()) != Some(SUPPRESS_SPACE_KEY)
+                            if list.len() != 2 || list[0].atom(s.vars()) != Some(SUPPRESS_SPACE_KEY)
                             {
                                 bail_expr!(
                                     config_value,
@@ -636,7 +635,10 @@ mod inner {
                                 );
                             }
                             let key_name = list[1].atom(s.vars()).ok_or_else(|| {
-                                anyhow_expr!(&list[1], "{SUPPRESS_SPACE_KEY} name must not be a list")
+                                anyhow_expr!(
+                                    &list[1],
+                                    "{SUPPRESS_SPACE_KEY} name must not be a list"
+                                )
                             })?;
                             let osc = str_to_oscode(key_name)
                                 .ok_or_else(|| anyhow_expr!(&list[1], "Unknown key name"))?;
