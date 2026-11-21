@@ -409,8 +409,9 @@ mod inner {
     /// 1-based line number and a ready-to-display message. Shared by config
     /// parsing (below) and the test-only config minimizer, so neither drifts
     /// from the other.
-    pub fn zch_file_lines(content: &str) -> std::result::Result<Vec<ZchFileLine<'_>>, (usize, String)>
-    {
+    pub fn zch_file_lines(
+        content: &str,
+    ) -> std::result::Result<Vec<ZchFileLine<'_>>, (usize, String)> {
         let mut lines = Vec::new();
         for (idx, line) in content.lines().enumerate() {
             let line_number = idx + 1;

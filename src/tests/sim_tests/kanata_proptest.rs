@@ -491,7 +491,9 @@ impl ReferenceStateMachine for KanataRef {
         // Degrades to a tiny idle when there are none so the arm is always a valid
         // strategy (the weight then just adds harmless idles).
         let taphold: BoxedStrategy<KanataTransition> = if state.taphold.is_empty() {
-            (1u16..=3).prop_map(|ms| KanataTransition::Idle { ms }).boxed()
+            (1u16..=3)
+                .prop_map(|ms| KanataTransition::Idle { ms })
+                .boxed()
         } else {
             let idxs: Vec<usize> = (0..state.taphold.len()).collect();
             let tap = proptest::sample::select(idxs.clone()).prop_map(KanataTransition::TapHoldTap);
@@ -638,9 +640,7 @@ impl ReferenceStateMachine for KanataRef {
             }
             // A literal must stay a plain key; if the dict shrank a key into a
             // tap-hold input, drop it (tap-hold tap is covered by TapHoldTap).
-            KanataTransition::Literal { key } => {
-                !state.taphold.iter().any(|k| k.input == *key)
-            }
+            KanataTransition::Literal { key } => !state.taphold.iter().any(|k| k.input == *key),
             _ => true,
         }
     }
@@ -1449,7 +1449,8 @@ impl StateMachineTest for ThSut {
         // Construction oracle: the accumulated output stream must match exactly.
         let got = event_seq(&raw);
         assert_eq!(
-            ref_state.expected, got,
+            ref_state.expected,
+            got,
             "\n  transition: {:?}\n  cfg: {}\n  raw: {}",
             transition,
             ref_state.cfg_string(),
