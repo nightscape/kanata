@@ -2834,16 +2834,26 @@ proptest! {
         );
         let content = "\n n\tno\n";
 
-        let space_first = net_text(&sim_zippy_file(
-            &cfg,
-            &format!("d:spc d:n t:{hold_gap} u:spc u:n t:300"),
-            content,
-        ));
-        let n_first = net_text(&sim_zippy_file(
-            &cfg,
-            &format!("d:n d:spc t:{hold_gap} u:n u:spc t:300"),
-            content,
-        ));
+        let mut texts = Vec::new();
+        for input in [
+            format!("d:spc d:n t:{hold_gap} u:spc u:n t:300"),
+            format!("d:n d:spc t:{hold_gap} u:n u:spc t:300"),
+        ] {
+            let raw = sim_zippy_file(&cfg, &input, content);
+            // Net text is blind to OS key coalescing; the key-state invariants are not.
+            let ctx = InvCtx {
+                events: &raw,
+                quiescent: true,
+                step_events: "",
+                prev_text: "",
+                corrective: false,
+            };
+            if let Err((id, e)) = run_invariants(&capset(&[Cap::OutputKeyState]), &ctx) {
+                prop_assert!(false, "invariant `{}` violated: {}\n  input: {}\n  raw: {}", id, e, input, raw);
+            }
+            texts.push(net_text(&raw));
+        }
+        let (space_first, n_first) = (&texts[0], &texts[1]);
 
         // A chord is a set: the two press orders are the same physical gesture
         // and must yield the same visible text.
