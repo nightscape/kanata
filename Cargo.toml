@@ -133,6 +133,13 @@ embed-resource = { version = "2.4.2", optional = true }
 indoc = { version = "2.0.4", optional = true }
 regex = { version = "1.10.4", optional = true }
 
+[dev-dependencies]
+# shortcut: fork for JSON-persisted state-machine regressions; both crates from it so one
+# proptest version is in the graph. Return to crates.io once proptest-rs/proptest merges it.
+proptest = { git = "https://github.com/nightscape/proptest", branch = "feat/state-machine-persisted-transitions" }
+proptest-state-machine = { git = "https://github.com/nightscape/proptest", branch = "feat/state-machine-persisted-transitions", features = ["persistence"] }
+serde = { version = "1", features = ["derive"] }
+
 [features]
 default = ["tcp_server","win_sendinput_send_scancodes", "zippychord"]
 perf_logging = []

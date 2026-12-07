@@ -934,24 +934,9 @@ fn sim_zippy_leading_space_first_no_double_space_press() {
     let raw = simulate_with_zippy_file_content(CFG, "d:spc d:n t:50", CONTENT).to_spaces();
     assert_eq!(
         Ok(()),
-        check_no_double_press(&raw),
+        super::kanata_proptest::check_no_double_press(&raw),
         "space-first leading-space chord must not press Space twice without a release\n  raw: {raw}"
     );
-}
-
-/// The OS coalesces a second press of a held key, so its effect is lost.
-fn check_no_double_press(events: &str) -> std::result::Result<(), String> {
-    let mut down = std::collections::BTreeSet::new();
-    for tok in events.split_whitespace() {
-        if let Some(name) = tok.strip_prefix("out:↓") {
-            if !down.insert(name) {
-                return Err(format!("key {name} pressed twice without a release"));
-            }
-        } else if let Some(name) = tok.strip_prefix("out:↑") {
-            down.remove(name);
-        }
-    }
-    Ok(())
 }
 
 fn overlap_net_text(ascii: &str) -> String {
