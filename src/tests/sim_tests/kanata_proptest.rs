@@ -427,22 +427,11 @@ fn proper_subsets(set: &BTreeSet<char>) -> Vec<BTreeSet<char>> {
 /// see ZIPPY_PBT_NOTES.md. Runs inside the generator's `prop_map`, so it also
 /// applies to every shrunk dictionary.
 fn prune_unmodelable_followups(children: &mut Vec<Child>, root_chords: &[BTreeSet<char>]) {
-    let siblings: Vec<BTreeSet<char>> = children.iter().map(child_chord).collect();
-    let keep: Vec<bool> = children
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            proper_subsets(&child_chord(c)).into_iter().all(|s| {
-                !root_chords.contains(&s)
-                    && !siblings
-                        .iter()
-                        .enumerate()
-                        .any(|(j, sib)| j != i && *sib == s)
-            })
-        })
-        .collect();
-    let mut kept = keep.into_iter();
-    children.retain(|_| kept.next().unwrap());
+    children.retain(|c| {
+        proper_subsets(&child_chord(c))
+            .into_iter()
+            .all(|s| !root_chords.contains(&s))
+    });
     for c in children.iter_mut() {
         prune_unmodelable_followups(&mut c.followups, root_chords);
     }
@@ -515,8 +504,8 @@ impl KanataModel {
 
     /// Whether a (pending followup, root) pair states the orphan rule and nothing else.
     /// The followup's keys must be a strict subset of the root's, so exactly one parse
-    /// is orphan-free, and no third root may be a subset of the pressed keys, which
-    /// would admit a further parse this two-way comparison does not model.
+    /// is orphan-free. No third root may be a subset of the pressed keys and no sibling
+    /// followup may equal them: either admits a further parse this comparison does not model.
     fn roll_pair_is_unambiguous(&self, followup: usize, root: usize) -> bool {
         let (Some(child), Some(rt)) = (
             self.prioritized.as_ref().and_then(|c| c.get(followup)),
@@ -542,10 +531,14 @@ impl KanataModel {
         if !(f.is_subset(&r) && f.len() < r.len()) {
             return false;
         }
-        !(0..self.roots.len()).filter(|i| *i != root).any(|i| {
+        let other_root = (0..self.roots.len()).filter(|i| *i != root).any(|i| {
             self.root_key_set(i)
                 .is_some_and(|other| other.is_subset(&r))
-        })
+        });
+        let other_followup = (0..self.prioritized.as_ref().map_or(0, Vec::len))
+            .filter(|i| *i != followup)
+            .any(|i| self.followup_key_set(i).is_some_and(|other| other == r));
+        !other_root && !other_followup
     }
 
     fn resolve(&self, target: &Target) -> (Vec<OutItem>, Vec<Child>, bool) {

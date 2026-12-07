@@ -101,7 +101,9 @@ struct ZchDynamicState {
     /// (`zch_release_key`). A later press that completes a longer chord supersedes it.
     /// This is what prevents over-eager expansion (the visible error->response->sure
     /// churn). See [[zippy-pbt-layout-blindspot]] / ZIPPY_PBT_NOTES.md.
-    zchd_deferred: Option<Arc<ZchChordOutput>>,
+    /// The flag is whether the chord came from the followup map, which it must
+    /// be activated as.
+    zchd_deferred: Option<(Arc<ZchChordOutput>, bool)>,
     /// Is Some when a chord has been activated which has possible follow-up chords.
     /// E.g. dy -> day
     ///      dy 1 -> Monday
@@ -545,15 +547,20 @@ impl ZchState {
                 // key typed by the shorter chord and kept by the longer one), so
                 // deferring it would defeat the feature, not remove churn.
                 let is_eager_prefix = a.zch_output.iter().any(|o| o.osc_and_is_noerase().1);
-                let has_strict_superset = !is_prioritized_activation
-                    && !a.zch_output.is_empty()
+                // A followup only defers for longer followups of the same chord.
+                let keys = self.zchd.zchd_input_keys.zchik_keys();
+                let has_strict_superset = !a.zch_output.is_empty()
                     && !is_eager_prefix
-                    && self
-                        .zch_chords
-                        .0
-                        .ssm_has_strict_superset_ksorted(self.zchd.zchd_input_keys.zchik_keys());
+                    && match (
+                        is_prioritized_activation,
+                        &self.zchd.zchd_prioritized_chords,
+                    ) {
+                        (true, Some(p)) => p.lock().0.ssm_has_strict_superset_ksorted(keys),
+                        (true, None) => unreachable!("prioritized activation without followups"),
+                        (false, _) => self.zch_chords.0.ssm_has_strict_superset_ksorted(keys),
+                    };
                 if has_strict_superset {
-                    self.zchd.zchd_deferred = Some(a);
+                    self.zchd.zchd_deferred = Some((a, is_prioritized_activation));
                     self.zch_echo_key(kb, osc)
                 } else {
                     self.zch_activate(
@@ -660,11 +667,19 @@ impl ZchState {
         // whether the on-screen char just past that prefix is a space, so this
         // activation's own trailing smart space can land on it instead of a
         // delete+retype (see `preserve_trailing_space`).
+        // When only echoed keys are to be erased, the word before them is final (its keys
+        // were released), so the prefix may reuse the echoes but never that word.
+        let only_echoes_erased = !is_prioritized_activation
+            && self.zchd.zchd_characters_to_delete_on_next_activation == self.zchd.zchd_echo_len;
+        let reusable = if only_echoes_erased {
+            let on_screen = &self.zchd.zchd_on_screen;
+            &on_screen[on_screen.len() - self.zchd.zchd_echo_len as usize..]
+        } else {
+            &self.zchd.zchd_on_screen[..]
+        };
         let common_prefix_len_from_past_activation =
-            common_output_prefix_len(&self.zchd.zchd_on_screen, &a.zch_output);
-        let on_screen_space_after_prefix = self
-            .zchd
-            .zchd_on_screen
+            common_output_prefix_len(reusable, &a.zch_output);
+        let on_screen_space_after_prefix = reusable
             .get(common_prefix_len_from_past_activation as usize)
             .map(|out| out.osc() == OsCode::KEY_SPACE)
             .unwrap_or(false);
@@ -988,9 +1003,9 @@ impl ZchState {
         // before the release is processed. Only a held chord key counts; a modifier
         // release keeps the chord deferred.
         if self.zchd.zchd_input_keys.zchik_contains(osc)
-            && let Some(a) = self.zchd.zchd_deferred.take()
+            && let Some((a, is_prioritized)) = self.zchd.zchd_deferred.take()
         {
-            self.zch_activate(kb, a, false, None, ZchTrailingSpace::Decide)?;
+            self.zch_activate(kb, a, is_prioritized, None, ZchTrailingSpace::Decide)?;
         }
         // Releasing a key a provisional followup consumed ends the alternative parse:
         // that key can no longer join a main chord, so the followup's word stands.
@@ -1017,9 +1032,9 @@ impl ZchState {
         layout_pending: bool,
     ) -> Result<(), std::io::Error> {
         if self.zchd.zchd_tick(is_caps_word_active, layout_pending)
-            && let Some(a) = self.zchd.zchd_deferred.take()
+            && let Some((a, is_prioritized)) = self.zchd.zchd_deferred.take()
         {
-            self.zch_activate(kb, a, false, None, ZchTrailingSpace::Decide)?;
+            self.zch_activate(kb, a, is_prioritized, None, ZchTrailingSpace::Decide)?;
         }
         Ok(())
     }

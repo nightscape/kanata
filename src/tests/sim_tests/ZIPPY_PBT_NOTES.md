@@ -210,9 +210,11 @@ union). Remaining:
 - Overlap within a hold via randomized press/release order (the bug lives here).
 - Multi-word sequences (fresh activations append).
 - Followups (incl. multi-level): single- AND multi-key components, each with an
-  optional leading space (the double-space "Washington" `␣w␣␣a` form). Multi-key
-  followups whose key-by-key formation would transiently match a sibling followup
-  or a root are pruned at generation — see deferred dimension 5.
+  optional leading space (the double-space "Washington" `␣w␣␣a` form). A sibling
+  followup that is a proper subset of another (`win d` / `win do`) is generated: the
+  smaller one defers while the larger is reachable, so formation is atomic. Multi-key
+  followups whose key-by-key formation would transiently match a root are pruned at
+  generation — see deferred dimension 5.
 - Outputs: lowercase + uppercase letters + space.
 - smart-space none / add-space-only / full. Full is now **non-vacuous**: a
   punctuation literal (`.`, the default smart-space-punctuation `Dot`) is generated,
@@ -284,7 +286,7 @@ union). Remaining:
 4. AltGr / ShiftAltGr / no-erase / single-output outputs and
    `output-character-mappings` (only reachable via that config).
 5. Multi-key followups whose formation is *non-atomic*: a proper subset of the
-   followup's keys that exactly matches a sibling followup or a root. Because the
+   followup's keys that exactly matches a root. Because the
    keys are pressed in shuffled order, that subset is transiently held and the
    smaller chord activates eagerly mid-press — changing which followups are
    pending (or firing a fresh root), so the gesture no longer resolves to the
