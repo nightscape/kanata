@@ -1431,3 +1431,42 @@ fn sim_zippychord_suppress_space_across_followup_boundary() {
         simulate_with_zippy_file_content(SUPPRESS_CFG, other_key_first, SUPPRESS_TSV).to_ascii();
     assert_eq!("charlie", overlap_net_text(&result), "raw: {result}");
 }
+
+// `win d` is a subset of its siblings `win do` and `win dw`, so pressing d first
+// must wait for the longer followup instead of typing "won".
+#[test]
+fn sim_zippychord_followup_deferred_for_longer_sibling() {
+    static CFG: &str = "(defsrc lalt)(deflayer base lalt)(defzippy file \
+        on-first-press-chord-deadline 50 followup-chord-deadline 300 \
+        idle-reactivate-time 100 smart-space full)";
+    static TSV: &str = "win\twin\nwin d\twon\nwin do\twindow\nwin dw\twindow\n";
+    let root = "d:w t:5 d:i t:5 d:n t:20 u:w u:i u:n t:60";
+    for (followup, expected) in [
+        ("d:d t:10 d:o t:20 u:d u:o t:400", "window "),
+        ("d:o t:10 d:d t:20 u:d u:o t:400", "window "),
+        ("d:d t:10 d:w t:20 u:d u:w t:400", "window "),
+        ("d:d t:20 u:d t:400", "won "),
+    ] {
+        let result =
+            simulate_with_zippy_file_content(CFG, &format!("{root} {followup}"), TSV).to_ascii();
+        assert_eq!(
+            expected,
+            overlap_net_text(&result),
+            "followup {followup}, raw: {result}"
+        );
+    }
+}
+
+// After `win`, `d` is echoed as a partial `win do` followup and `n` completes the main
+// chord `dn`. Only the echo is erased, so the finished "win " must not count as a
+// prefix of the new "win".
+#[test]
+fn sim_zippychord_main_chord_after_partial_followup() {
+    static CFG: &str = "(defsrc lalt)(deflayer base lalt)(defzippy file \
+        on-first-press-chord-deadline 50 followup-chord-deadline 300 \
+        idle-reactivate-time 100 smart-space full)";
+    static TSV: &str = "win\twin\nwin do\twindow\ndn\twin\n";
+    let input = "d:w t:5 d:i t:5 d:n t:20 u:w u:i u:n t:60 d:d t:10 d:n t:20 u:d u:n t:400";
+    let result = simulate_with_zippy_file_content(CFG, input, TSV).to_ascii();
+    assert_eq!("win win ", overlap_net_text(&result), "raw: {result}");
+}
