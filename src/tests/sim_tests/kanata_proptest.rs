@@ -1344,6 +1344,8 @@ pub(super) const CHORD_SPREAD_MS: std::ops::RangeInclusive<u16> = 0..=30;
 /// From the last chord press to the first chord release.
 pub(super) const CHORD_HOLD_MS: std::ops::RangeInclusive<u16> = 50..=120;
 pub(super) const CHORD_GAP_MS: std::ops::RangeInclusive<u16> = 400..=800;
+/// From the last release of a chord to the first press of its followup.
+pub(super) const FOLLOWUP_GAP_MS: std::ops::RangeInclusive<u16> = 0..=200;
 pub(super) const GESTURE_IDLE_MS: u32 = 500;
 
 #[derive(Clone, Debug)]
@@ -1369,18 +1371,15 @@ pub(super) fn arb_key_timing() -> impl Strategy<Value = KeyTiming> {
 /// Physical input events `(ms, is_press, sim key name)`.
 pub(super) type Timeline = Vec<(u32, bool, String)>;
 
-/// Types `keys` in order from `start`; at most two keys are ever held at once.
-/// Returns the timeline and the time of the last release.
-pub(super) fn typing_timeline(keys: &[(String, KeyTiming)], start: u32) -> (Timeline, u32) {
-    let mut tl = Timeline::new();
+/// `(press, release)` ms of each key when `keys` are typed in order from `start`;
+/// at most two keys are ever held at once.
+pub(super) fn typing_times(keys: &[(String, KeyTiming)], start: u32) -> Vec<(u32, u32)> {
+    let mut times = Vec::new();
     let mut press = start;
     let mut prev_release = start;
-    let mut end = start;
     for (i, (key, tm)) in keys.iter().enumerate() {
         let release = press + u32::from(tm.hold);
-        tl.push((press, true, key.clone()));
-        tl.push((release, false, key.clone()));
-        end = end.max(release);
+        times.push((press, release));
         let next_is_same = keys.get(i + 1).is_some_and(|(k, _)| k == key);
         let next = match tm.rollover {
             Some(overlap) if !next_is_same => release - u32::from(overlap),
@@ -1390,7 +1389,16 @@ pub(super) fn typing_timeline(keys: &[(String, KeyTiming)], start: u32) -> (Time
         press = next.max(prev_release + 1);
         prev_release = release;
     }
-    (tl, end)
+    times
+}
+
+pub(super) fn typing_timeline(keys: &[(String, KeyTiming)], times: &[(u32, u32)]) -> Timeline {
+    keys.iter()
+        .zip(times)
+        .flat_map(|((key, _), &(press, release))| {
+            [(press, true, key.clone()), (release, false, key.clone())]
+        })
+        .collect()
 }
 
 /// One chord gesture over `n` keys (indices): every key is pressed before any is released.
@@ -1630,19 +1638,11 @@ fn inv_clean_release(ctx: &InvCtx) -> Result<(), String> {
     if !ctx.quiescent {
         return Ok(());
     }
-    let mut down: BTreeSet<&str> = BTreeSet::new();
-    for tok in ctx.events.split_whitespace() {
-        if let Some(name) = tok.strip_prefix("out:↓") {
-            down.insert(name);
-        } else if let Some(name) = tok.strip_prefix("out:↑") {
-            down.remove(name);
-        }
-    }
+    let down = super::output_keys_down(ctx.events);
     if down.is_empty() {
         Ok(())
     } else {
-        let held: Vec<&str> = down.into_iter().collect();
-        Err(format!("keys still held at rest: {}", held.join(", ")))
+        Err(format!("keys still held at rest: {}", down.join(", ")))
     }
 }
 

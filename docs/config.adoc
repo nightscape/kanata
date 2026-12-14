@@ -7075,11 +7075,20 @@ initial chords;
 this lets you keep a tight `on-first-press-chord-deadline`
 while giving followups — especially multi-key ones — a more forgiving window.
 When unset, it defaults to the value of `on-first-press-chord-deadline`.
++
+A chord that exists only as the start of followups
+(for example `o` when the file defines `o auth` but not `o`)
+types nothing of its own and keeps zippy open only for its followups:
+while its keys are held, another key completes a main chord
+only within `on-first-press-chord-deadline` of the first press;
+after its keys are released, only its followups can activate,
+and any other key is typed normally and disables zippy.
 
 | `$idle-time-millis`
 | Number of milliseconds.
-After typing ends and this configured number of milliseconds elapses,
+Once this configured number of milliseconds passes with no key press or release,
 zippy will be re-enabled from being temporarily disabled.
+A press while zippy waits to re-enable restarts the wait.
 
 | `$smart-space-cfg`
 | Determines the smart space behaviour.

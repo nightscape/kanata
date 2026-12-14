@@ -37,6 +37,102 @@ Philosophy: generate as broadly as possible; narrow only for invalid input
   **GREEN**: the chord×tap-hold press-order bug, asserted as the intended
   order-independence invariant and now fixed (see the fixed-bug section below).
 
+## Real-config typing vs. chording (`zippychord_real_cfg_tests.rs`)
+Loads the user's real config (`ZIPPY_REAL_CFG=<path to .kbd>`; every `*.tsv` beside it is
+provided as `./<name>`), so layout×zippy interactions are in scope. `#[ignore]`d only because
+of that external file; without the env var they panic. Static examples run with the
+`defzippy` timers they were recorded under (`RECORDED_TIMERS`: 50/300/100), so they keep
+their meaning when the user retunes; random cases read the live timers. A followup line
+also defines its root, so roots without a line of their own are generated as prefix chords
+(empty output). Observable: net output keys
+(`net_keys`), compared against the key the typing layer emits for each typed letter.
+Generators (`arb_key_timing`/`typing_times`, `arb_chord_gesture`/`chord_timeline`) and their
+timing constants live in `kanata_proptest.rs`; the constants are to be calibrated from the
+user's typing logs. A rolled pair can be pressed as little as 10 ms apart
+(`TYPING_HOLD_MS` min − `TYPING_ROLLOVER_OVERLAP_MS` max), which overlaps the chord spread.
+- `zippy_real_cfg_typing_is_literal_spec` — **INTENTIONALLY RED**. Typing yields exactly the
+  typed text. Today's rules decide by timing alone (idle re-enable, then all keys within the
+  chord deadline), so a rolled pair after a pause (`able` → `abwell  `) is indistinguishable
+  from a chord. This is the executable spec for a future rule that tells chords from typing
+  by co-hold duration or release order; do not narrow it.
+- `zippy_real_cfg_typing_is_literal_now` — **GREEN**. The same property minus the streams the
+  current rules allow to chord, as named predicates: `rolls_into_chord_after_idle` (a key
+  after idle-reactivate-time of no key activity, next key within the chord deadline) and
+  `may_complete_prefix_followup` (after a prefix chord's release, the next key belongs to one
+  of its followups). Static examples: the hardware `resources` log, `act` after the prefix
+  chord `a`, and `can ou` (a prefix chord right after a word with pending followups gets its
+  own chord deadline).
+- `zippy_real_cfg_chording_expands` — **GREEN**. Chords (any press order, ≤30 ms spread)
+  expand with the smart space, also a root followed by one of its followups, incl. prefix
+  chords (`o` then `auth` → `oauth `), which get their own generator arm because they are
+  only 23 of 479 followup pairs. Static examples: `in` then `fo` → `info `; ` a`, then
+  `o` held into `bo`, then `th` → `a both `.
+
+## Bug surfaced & FIXED: mid-word chords after idle re-enable or a prefix chord
+Hardware log: typing `resources` gave `resyou rces`.
+- A press during WaitEnable did not restart the idle timer, so zippy re-enabled while a key
+  was still held mid-word. FIXED: such a press restarts the wait (`zch_press_key`).
+- A *prefix chord* (root with empty output and followups, e.g. `o` of `o auth`) activated
+  like a word: it restarted the deadline with `followup-chord-deadline` and left main chords
+  open, so `u` 72 ms after `o` still formed `ou` → `you`. FIXED with `ZchPrefix`: its held
+  keys join a main chord only within the chord deadline from the first press; after its
+  release only its followups fire and any other key is typing.
+- An empty-output main match overrode a followup in progress (`in`, then `o` of `fo`
+  activated the prefix chord `o` → `in of`). FIXED: only a main chord with output overrides a
+  partial followup.
+- Found by a verifier and the extended C after the first fix:
+  - A followup of a prefix chord recorded an orphan-free undo; completing a main chord with
+    its held keys then re-activated the empty-output prefix without a key and panicked
+    (poisoning the zippy mutex). FIXED: no undo is recorded when the replaced activation has
+    empty output — restoring it would orphan its own keys, and only followups may fire after
+    it. Repro: `zippychord_sim_tests::sim_zippychord_prefix_followup_is_not_undone_into_main_chord`
+    (custom dictionary; the generators do not build this gesture).
+  - A prefix chord pressed while a word's followup countdown ran kept that countdown, so it
+    stayed `Forming` far past its own chord deadline. FIXED: `Forming` gets the chord
+    deadline minus the ticks since the first press of the held keys.
+  - A prefix chord while a word's followups were pending, or a prefix chord extended into a
+    longer one (`o` → `bo`), added its keys to the previous count, so its followup erased
+    one char too many. FIXED: a prefix chord first makes the pending word final
+    (`zchd_cancel_followup`), so it owns only the held keys' echoes (asserted).
+  - An edit key while a prefix chord's keys are held cancelled its followups and reopened
+    main chords to those keys. FIXED: that soft-resets (the held keys are typing).
+- Found by the held-over gesture (next gesture while a key of the previous chord or followup
+  is still held); none of the generators built it before:
+  - A key held from a finished word plus a new key matched a prefix root (`abt` → `about`,
+    keep `b`, press `o` of `bo th`) and hit the prefix assert. FIXED: a prefix chord fires
+    only when the held keys are its own echoes (`zchd_held_keys_are_echoes`); else the key is
+    typing (`about o`).
+  - Held followup keys plus new keys completed a prefix root through the orphan-free
+    correction, which then activated the empty output without a key and panicked. FIXED: the
+    correction needs a main chord with output.
+  - Followup activation clears the input keys, so a later chord typing a still-held key
+    (`th ou` → `though`, keep `ou`, `pr` → `pro`) pressed it twice. FIXED: `type_osc` asks
+    `zchd_held_keys`, the physically held keys, which no chord state clears.
+  - A panic poisoned the zippy mutex and every later `zch()` reset the state, so one crash
+    hid all later failures in the same process. FIXED: the poison is cleared on the first reset.
+  - When the followup window of a lone prefix-root tap (`o`, `a`) ended, the tap's echo
+    stayed counted as an echo of held keys. The next chord starting with that key failed
+    the echo gate (`oou` for `o`, then `ou`), and `in` erased the `o` (`in `). FIXED, one
+    root: cancelling a followup keeps only the echoes of keys still held; the others are
+    final text. Static examples in C, plus the C arm "prefix tap, pause past the followup
+    deadline, chord pressed root key first".
+  - `zchd_held_keys` missed a release when `zch_release_key` returned early (empty
+    dictionary after `zippy-change-config`, suppress-space key), so a later chord left that
+    key down. FIXED: press and release update it on every path.
+    Repro: `zippychord_sim_tests::sim_zippychord_change_config_does_not_leave_held_key_down`.
+  - The sim harness asserts that no output key is down at rest for every defzippy config
+    whose input releases all keys and ends with a wait.
+  - `zippy_real_cfg_rolls_are_well_formed`: random overlapping rolls (at most 4 held,
+    0-250 ms apart); fails on the round-3 code (double Space press), green since.
+  - Tests: `zippy_real_cfg_held_over_is_well_formed` (generator arm),
+    `zippy_real_cfg_held_over_sweep` (every enumerated shape of the real dictionary; 623 of
+    3538 failed before the fix: 443 prefix assert, 179 empty-output `expect`, 1 double press),
+    `zippychord_sim_tests::sim_zippychord_prefix_chord_with_held_keys_does_not_panic`
+    (the verifier's synthetic repros A1, P1, A8).
+- OPEN (minor): `in`, then a lone tap of `o`, then `auth` gives `in oauth` (typed
+  literally). `o` is taken as the start of followup `in fo`; when it is released alone it
+  should become the prefix chord `o`, giving `in oauth `.
+
 ## Framework generalisation (prototype)
 
 `kanata_proptest.rs` is being grown from a zippychord-only PBT into a general

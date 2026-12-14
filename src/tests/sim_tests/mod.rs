@@ -14,7 +14,7 @@ use crate::{
     str_to_oscode,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Parse a fakekey specification like "name" or "name:action"
 /// Returns (name, action) where action defaults to Press if not specified.
@@ -162,6 +162,19 @@ mod zippychord_real_cfg_tests;
 #[cfg(feature = "zippychord")]
 mod zippychord_sim_tests;
 
+/// Output keys pressed and not released by the end of `events`.
+fn output_keys_down(events: &str) -> Vec<&str> {
+    let mut down: Vec<&str> = Vec::new();
+    for tok in events.split_whitespace() {
+        if let Some(name) = tok.strip_prefix("out:↓") {
+            down.push(name);
+        } else if let Some(name) = tok.strip_prefix("out:↑") {
+            down.retain(|d| *d != name);
+        }
+    }
+    down
+}
+
 fn simulate<S: AsRef<str>>(cfg: S, sim: S) -> String {
     simulate_with_file_content(cfg, sim, Default::default())
 }
@@ -237,7 +250,30 @@ fn simulate_with_file_content<S: AsRef<str>>(
         }
     }
     drop(_lk);
-    k.kbd_out.outputs.events.join("\n")
+    let events = k.kbd_out.outputs.events.join("\n");
+    let mut physically_held = FxHashSet::default();
+    for pair in sim.as_ref().split_whitespace() {
+        match pair.split_once(':') {
+            Some(("d", key)) => physically_held.insert(key),
+            Some(("u", key)) => physically_held.remove(key),
+            _ => false,
+        };
+    }
+    let ends_at_rest = sim
+        .as_ref()
+        .split_whitespace()
+        .last()
+        .is_some_and(|p| p.starts_with("t:"));
+    // Other features (macros, vkeys, controllers) may leave keys down by design.
+    let is_zippy = cfg.as_ref().contains("defzippy");
+    if is_zippy && physically_held.is_empty() && ends_at_rest {
+        let stuck = output_keys_down(&events);
+        assert!(
+            stuck.is_empty(),
+            "output keys left down at rest: {stuck:?}\n{events}"
+        );
+    }
+    events
 }
 
 #[allow(unused)]

@@ -1540,3 +1540,73 @@ fn sim_zippychord_correction_retypes_only_what_the_followup_erased() {
     let result = simulate_with_zippy_file_content(cfg, input, tsv).to_ascii();
     assert_eq!("B a aA", overlap_net_text(&result), "raw: {result}");
 }
+
+#[test]
+fn sim_zippychord_prefix_followup_is_not_undone_into_main_chord() {
+    // `o` is a prefix chord (only `o x` exists). Its followup `x` fires; `y` pressed while
+    // `x` is held must not turn the gesture into the main chord `xy`: only followups may
+    // fire after a prefix chord, and putting `o` back would orphan its key anyway.
+    let cfg = "(defsrc)(deflayer base)(defzippy file on-first-press-chord-deadline 50 followup-chord-deadline 300 idle-reactivate-time 100 smart-space none)";
+    let content = "o x\tox\nxy\twhy\n";
+    let result = simulate_with_zippy_file_content(
+        cfg,
+        "t:500 d:o t:40 u:o t:50 d:x t:30 d:y t:30 u:x u:y t:500",
+        content,
+    );
+    assert_eq!("oxy", super::kanata_proptest::net_text(&result));
+}
+
+#[test]
+fn sim_zippychord_prefix_chord_with_held_keys_does_not_panic() {
+    // A key held from a finished word, or a correction to an empty-output root, must not
+    // reach an empty-output activation without a key press.
+    let cfg = "(defsrc lalt)(deflayer base lalt)(defzippy file on-first-press-chord-deadline 50 followup-chord-deadline 300 idle-reactivate-time 100 smart-space full)";
+    for (content, input, expected) in [
+        // `b` of the finished `ab` held, then `c`: not the prefix chord `bc`
+        (
+            "ab\tab\nbc z\tbcz\n",
+            "t:500 d:a d:b t:30 u:a t:10 d:c t:30 u:b u:c t:500",
+            "ab c",
+        ),
+        // followup `x` held, then `y`: completing the prefix root `xy` is no correction
+        (
+            "ab\tab\nab x\tabx\nxy z\txyz\n",
+            "t:500 d:a d:b t:30 u:a u:b t:60 d:x t:30 d:y t:30 u:x u:y t:500",
+            "abx y",
+        ),
+        // empty followup link `t` held, then `c`: the prefix root `tc` is no correction
+        (
+            "ge\tge\nge t x\tgetx\ntc z\ttcz\n",
+            "t:500 d:g d:e t:30 u:g u:e t:60 d:t t:20 d:c t:20 u:t u:c t:500",
+            "ge tc",
+        ),
+    ] {
+        let result = simulate_with_zippy_file_content(cfg, input, content);
+        assert_eq!(
+            expected,
+            super::kanata_proptest::net_text(&result),
+            "{input}\n{result}"
+        );
+        super::kanata_proptest::check_no_double_press(&result).unwrap();
+    }
+}
+
+/// A key held while the dictionary switches to and from an empty one is still released
+/// once: the harness asserts no output key is left down at rest.
+#[test]
+fn sim_zippychord_change_config_does_not_leave_held_key_down() {
+    let mut fcontent = FxHashMap::default();
+    fcontent.insert("file".into(), "ab\txa".into());
+    fcontent.insert("file2".into(), "".into());
+    let result = simulate_with_file_content(
+        "(defsrc lalt rctl)
+         (deflayer base
+           (zippy-change-config dictionary file2)
+           (zippy-change-config dictionary file))
+         (defzippy file)",
+        "t:500 d:x t:20 d:lalt u:lalt t:20 u:x t:50 d:rctl u:rctl t:500 \
+         d:a d:b t:30 u:a u:b t:500",
+        fcontent,
+    );
+    assert_eq!("xxa", super::kanata_proptest::net_text(&result), "{result}");
+}

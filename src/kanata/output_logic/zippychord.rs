@@ -60,6 +60,8 @@ pub(crate) fn zch() -> MutexGuard<'static, ZchState> {
     match ZCH.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
+            // Reset once: a still-poisoned lock would wipe the state on every later call.
+            ZCH.clear_poison();
             let mut inner = poisoned.into_inner();
             inner.zchd.zchd_reset();
             inner
@@ -80,6 +82,21 @@ enum ZchLastPressClassification {
     #[default]
     IsChord,
     NotChord,
+}
+
+/// How far the pending followups of a *prefix chord* reach. A prefix chord is a root
+/// chord with empty output and followups (e.g. `o` of `o auth`): it types nothing of its
+/// own, so it must not keep zippy open for main chords the way a typed word does.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ZchPrefix {
+    /// The pending followups, if any, belong to a chord that typed a word.
+    #[default]
+    None,
+    /// A prefix chord activated; its keys are held and the chord deadline from the first
+    /// press runs, so another key may still complete a main chord with them.
+    Forming,
+    /// Only the prefix chord's followups may fire; any other key is typing.
+    FollowupsOnly,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +142,9 @@ struct ZchFollowupUndo {
 struct ZchDynamicState {
     /// Input to compare against configured available chords to output.
     zchd_input_keys: ZchInputKeys,
+    /// Keys physically held now. Unlike `zchd_input_keys`, never cleared by a chord
+    /// ending, so an output char on a held key is typed without a second press.
+    zchd_held_keys: ZchInputKeys,
     /// Whether chording should be enabled or disabled.
     /// Chording will be disabled if:
     /// - further presses cannot possibly activate a chord
@@ -153,6 +173,8 @@ struct ZchDynamicState {
     /// contained within `zchd_prioritized_chords`. This is cleared if the input is such that an
     /// activation is no longer possible.
     zchd_prioritized_chords: Option<Arc<parking_lot::Mutex<ZchPossibleChords>>>,
+    /// Whether `zchd_prioritized_chords` came from a prefix chord, and how far they reach.
+    zchd_prefix: ZchPrefix,
     /// Tracks the prior output character count
     /// because it may need to be erased (see `zchd_prioritized_chords).
     zchd_prior_activation_output_count: i16,
@@ -188,6 +210,9 @@ struct ZchDynamicState {
     /// possible; after which if a chord has not been activated, zippychording is disabled. This
     /// state is the counter for this deadline.
     zchd_ticks_until_disable: u16,
+    /// Deadline ticks since the first press of the keys currently held; frozen like the
+    /// deadline while the layout defers output.
+    zchd_ticks_since_first_press: u16,
     /// Current state of caps-word, which is a factor in handling capitalization.
     zchd_is_caps_word_active: bool,
     /// Current state of lsft which is a factor in handling capitalization.
@@ -255,6 +280,10 @@ impl ZchDynamicState {
                 // first it queues the other key so both arrive together, but when the
                 // plain key is pressed first it races ahead and the deadline can
                 // expire before the delayed key ever arrives (chord lost).
+                if !layout_pending {
+                    self.zchd_ticks_since_first_press =
+                        self.zchd_ticks_since_first_press.saturating_add(1);
+                }
                 if !layout_pending && self.zchd_ticks_until_disable > 0 {
                     self.zchd_ticks_until_disable = self.zchd_ticks_until_disable.saturating_sub(1);
                     if self.zchd_ticks_until_disable == 0 {
@@ -268,6 +297,9 @@ impl ZchDynamicState {
                             // its own followups, which cancels the pending one.
                             log::debug!("zippy deadline elapsed->fire deferred chord");
                             fire_deferred = true;
+                        } else if self.zchd_prefix == ZchPrefix::Forming {
+                            log::debug!("zippy prefix chord deadline elapsed->followups only");
+                            self.zchd_prefix = ZchPrefix::FollowupsOnly;
                         } else if self.zchd_prioritized_chords.is_some() {
                             // Followup deadline elapsed: cancel the pending followup but stay
                             // enabled and ready for a fresh chord (a deliberate activation already
@@ -334,6 +366,7 @@ impl ZchDynamicState {
         log::debug!("zchd clear historical data");
         self.zchd_characters_to_delete_on_next_activation = 0;
         self.zchd_prioritized_chords = None;
+        self.zchd_prefix = ZchPrefix::None;
         self.zchd_deferred = None;
         self.zchd_prior_activation_output_count = 0;
         self.zchd_on_screen.clear();
@@ -348,9 +381,14 @@ impl ZchDynamicState {
     fn zchd_cancel_followup(&mut self) {
         log::debug!("zchd cancel pending followup");
         self.zchd_prioritized_chords = None;
+        self.zchd_prefix = ZchPrefix::None;
         self.zchd_deferred = None;
         self.zchd_followup_undo = None;
         self.zchd_prior_activation_output_count = 0;
+        // Echoes of released keys are final text; only held keys can still form a chord.
+        self.zchd_echo_len = self
+            .zchd_echo_len
+            .min(self.zchd_input_keys.zchik_len() as i16);
         assert!(
             self.zchd_echo_len as usize <= self.zchd_on_screen.len(),
             "echoed {} keys but only {} entries on screen",
@@ -362,9 +400,14 @@ impl ZchDynamicState {
         self.zchd_characters_to_delete_on_next_activation = self.zchd_echo_len;
     }
 
-    /// Same end state as the followup deadline elapsing.
+    /// Same end state as the followup deadline elapsing. With a prefix chord's keys still
+    /// held, they are typing: cancelling its followups must not reopen main chords to them.
     fn zchd_end_followup_on_edit(&mut self) {
         if self.zchd_prioritized_chords.is_none() {
+            return;
+        }
+        if self.zchd_prefix != ZchPrefix::None && !self.zchd_input_keys.zchik_is_empty() {
+            self.zchd_soft_reset();
             return;
         }
         self.zchd_cancel_followup();
@@ -372,6 +415,14 @@ impl ZchDynamicState {
         if self.zchd_input_keys.zchik_is_empty() {
             self.zchd_ticks_until_disable = 0;
         }
+    }
+
+    /// Whether every held key but the one just pressed is an echo on screen and nothing
+    /// before them is still owned once pending followups are cancelled.
+    fn zchd_held_keys_are_echoes(&self) -> bool {
+        self.zchd_input_keys.zchik_keys().len() == self.zchd_echo_len as usize + 1
+            && (self.zchd_prioritized_chords.is_some()
+                || self.zchd_prior_activation_output_count == 0)
     }
 
     /// Returns true if dynamic zch state is such that idling optimization can activate.
@@ -390,12 +441,16 @@ impl ZchDynamicState {
     fn zchd_press_key(&mut self, osc: OsCode) {
         if self.zchd_input_keys.zchik_is_empty() {
             self.zchd_first_pressed_key = Some(osc);
+            self.zchd_ticks_since_first_press = 0;
         }
         self.zchd_input_keys.zchik_insert(osc);
     }
 
     fn zchd_release_key(&mut self, osc: OsCode, followup_deadline_ticks: u16) {
         self.zchd_input_keys.zchik_remove(osc);
+        if self.zchd_prefix == ZchPrefix::Forming {
+            self.zchd_prefix = ZchPrefix::FollowupsOnly;
+        }
         match (self.zchd_last_press, self.zchd_input_keys.zchik_is_empty()) {
             (ZchLastPressClassification::NotChord, true) => {
                 log::debug!("all released->zippy wait enable");
@@ -461,6 +516,7 @@ impl ZchState {
         osc: OsCode,
     ) -> Result<(), std::io::Error> {
         zlog!("P\t{}\t{:?}", zlog_key(osc), self.zchd.zchd_enabled_state);
+        self.zchd.zchd_held_keys.zchik_insert(osc);
         // The suppress-space key is a flag that does not participate in chord
         // matching, only recording its held state (like altgr). It passes
         // through with its normal output, so choose a key whose passthrough is
@@ -509,6 +565,10 @@ impl ZchState {
         }
         self.zchd.zchd_smart_space_state = ZchSmartSpaceState::Inactive;
         if self.zchd.zchd_enabled_state != ZchEnabledState::Enabled {
+            // Re-enabling waits for idle-reactivate-time without any key activity.
+            if self.zchd.zchd_enabled_state == ZchEnabledState::WaitEnable {
+                self.zchd.zchd_state_change(&self.zch_cfg);
+            }
             return kb.press_key(osc);
         }
 
@@ -540,7 +600,7 @@ impl ZchState {
                 .ssm_get_or_is_subset_ksorted(self.zchd.zchd_input_keys.zchik_keys());
         }
         let is_prioritized_activation = matches!(activation, HasValue(..));
-        if !is_prioritized_activation {
+        if !is_prioritized_activation && self.zchd.zchd_prefix != ZchPrefix::FollowupsOnly {
             let from_main = self
                 .zch_chords
                 .0
@@ -551,7 +611,10 @@ impl ZchState {
             // chords — soft-resetting away the pending followup so it can never
             // accumulate its remaining keys (single-key followups dodge this by
             // returning `HasValue` on the first press).
-            if matches!(from_main, HasValue(..)) || matches!(activation, Neither) {
+            // A prefix chord types nothing, so it does not abandon a followup in progress.
+            if matches!(&from_main, HasValue(a) if !a.zch_output.is_empty())
+                || matches!(activation, Neither)
+            {
                 activation = from_main;
             }
         }
@@ -565,10 +628,12 @@ impl ZchState {
             for k in undo.keys.iter().copied() {
                 union.zchik_insert(OsCode::from(k));
             }
+            // A prefix chord types nothing, so completing one leaves its keys orphaned too.
             if let HasValue(orphan_free) = self
                 .zch_chords
                 .0
                 .ssm_get_or_is_subset_ksorted(union.zchik_keys())
+                && !orphan_free.zch_output.is_empty()
             {
                 return self.zch_correct_to_orphan_free(kb, undo, orphan_free, union);
             }
@@ -576,6 +641,16 @@ impl ZchState {
         }
 
         match activation {
+            // A key still held from a finished word is not an echo the prefix chord could
+            // own: with it, the new key is typing.
+            HasValue(a)
+                if !is_prioritized_activation
+                    && a.zch_output.is_empty()
+                    && !self.zchd.zchd_held_keys_are_echoes() =>
+            {
+                self.zchd.zchd_soft_reset();
+                kb.press_key(osc)
+            }
             HasValue(a) => {
                 // Over-eager guard: if the held keys are also a proper subset of a
                 // longer chord that could still be completed, do not expand yet. Echo
@@ -714,6 +789,13 @@ impl ZchState {
         );
         // Any activation supersedes a pending deferred chord.
         self.zchd.zchd_deferred = None;
+        let is_prefix =
+            !is_prioritized_activation && a.zch_output.is_empty() && a.zch_followups.is_some();
+        // A prefix chord does not replace the word whose followups were pending, so that
+        // word becomes final, exactly as when its followup deadline elapses.
+        if is_prefix && self.zchd.zchd_prioritized_chords.is_some() {
+            self.zchd.zchd_cancel_followup();
+        }
         // Reuse the longest prefix this activation's output shares with what is
         // already on screen (`zchd_on_screen` — echoed input keys, the prior
         // activation's output, and any trailing smart space). This drives both
@@ -745,12 +827,28 @@ impl ZchState {
         // chord has followups use the followup deadline. (This is the held-continuation path
         // where keys are not released between chords; the release-then-press path re-arms via
         // `zchd_activate_chord_deadline` above.)
-        let restart_deadline = if a.zch_followups.is_some() {
-            self.zch_cfg.zch_cfg_ticks_followup_deadline
+        // A prefix chord keeps the chord deadline from the first press: it bounds how long
+        // its held keys may still join a main chord.
+        self.zchd.zchd_prefix = if is_prefix {
+            let left = self
+                .zch_cfg
+                .zch_cfg_ticks_chord_deadline
+                .saturating_sub(self.zchd.zchd_ticks_since_first_press);
+            self.zchd.zchd_restart_deadline(left);
+            if left == 0 {
+                ZchPrefix::FollowupsOnly
+            } else {
+                ZchPrefix::Forming
+            }
         } else {
-            self.zch_cfg.zch_cfg_ticks_chord_deadline
+            let restart_deadline = if a.zch_followups.is_some() {
+                self.zch_cfg.zch_cfg_ticks_followup_deadline
+            } else {
+                self.zch_cfg.zch_cfg_ticks_chord_deadline
+            };
+            self.zchd.zchd_restart_deadline(restart_deadline);
+            ZchPrefix::None
         };
-        self.zchd.zchd_restart_deadline(restart_deadline);
 
         // Whether the user wants to suppress the trailing smart space
         // for this activation. `Key` mode suppresses while the flag key
@@ -827,6 +925,10 @@ impl ZchState {
             // do any backspacing. A deferred chord is never empty (the over-eager guard
             // requires a non-empty output), so this branch always has a triggering key.
             let osc = osc.expect("empty-output activation only happens on a key press");
+            assert!(
+                !is_prefix || self.zchd.zchd_prior_activation_output_count == 0,
+                "a prefix chord owns only the held keys' echoes"
+            );
             self.zchd.zchd_characters_to_delete_on_next_activation += 1;
             self.zchd.zchd_prior_activation_output_count +=
                 self.zchd.zchd_input_keys.zchik_keys().len() as i16;
@@ -955,7 +1057,7 @@ impl ZchState {
             // OS no-op, the same pattern type_osc already relies on. The
             // smart space itself stays a clean tap so holding the physical
             // space does not auto-repeat it.
-            if self.zchd.zchd_input_keys.zchik_contains(OsCode::KEY_SPACE) {
+            if self.zchd.zchd_held_keys.zchik_contains(OsCode::KEY_SPACE) {
                 kb.release_key(OsCode::KEY_SPACE)?;
             }
             // Skip the tap entirely when the trailing space was preserved
@@ -1009,21 +1111,24 @@ impl ZchState {
         // link (`do s` => `do s n`) accumulates from empty. They move to
         // `zchd_followup_undo` rather than being forgotten: while they are still held
         // they can complete a main chord, and that parse orphans no key, so it wins.
+        // Not after a prefix chord: putting it back would orphan its own keys, and only
+        // its followups may fire after it.
         // Emptying the input set makes the next followup reachable without the full
         // release that would otherwise have zeroed this counter, and what is on screen
         // is owned by `zchd_prior_activation_output_count` alone; leaving it set would
         // double-count the word and over-delete.
         if is_prioritized_activation {
-            self.zchd.zchd_followup_undo =
-                self.zchd
-                    .zchd_last_activation
-                    .take()
-                    .map(|replaced| ZchFollowupUndo {
-                        replaced,
-                        keys: self.zchd.zchd_input_keys.zchik_keys().to_vec(),
-                        first_pressed: self.zchd.zchd_first_pressed_key,
-                        added_trailing_space: self.zchd.zchd_last_activation_added_space,
-                    });
+            self.zchd.zchd_followup_undo = self
+                .zchd
+                .zchd_last_activation
+                .take()
+                .filter(|replaced| !replaced.zch_output.is_empty())
+                .map(|replaced| ZchFollowupUndo {
+                    replaced,
+                    keys: self.zchd.zchd_input_keys.zchik_keys().to_vec(),
+                    first_pressed: self.zchd.zchd_first_pressed_key,
+                    added_trailing_space: self.zchd.zchd_last_activation_added_space,
+                });
             self.zchd.zchd_input_keys.zchik_clear();
             self.zchd.zchd_characters_to_delete_on_next_activation = 0;
         }
@@ -1040,6 +1145,13 @@ impl ZchState {
         kb: &mut KbdOut,
         osc: OsCode,
     ) -> Result<(), std::io::Error> {
+        // After the release is handled: a deferred chord fires while its keys are still down.
+        let released = self.zch_handle_release(kb, osc);
+        self.zchd.zchd_held_keys.zchik_remove(osc);
+        released
+    }
+
+    fn zch_handle_release(&mut self, kb: &mut KbdOut, osc: OsCode) -> Result<(), std::io::Error> {
         zlog!("R\t{}\t{:?}", zlog_key(osc), self.zchd.zchd_enabled_state);
         if let ZchSuppressSpaceCfg::Key(k) = self.zch_cfg.zch_cfg_suppress_space
             && osc == k
@@ -1125,7 +1237,7 @@ fn common_output_prefix_len(on_screen: &[ZchOutput], output: &[ZchOutput]) -> i1
 }
 
 fn type_osc(osc: OsCode, kb: &mut KbdOut, zchd: &ZchDynamicState) -> Result<(), std::io::Error> {
-    if zchd.zchd_input_keys.zchik_contains(osc) {
+    if zchd.zchd_held_keys.zchik_contains(osc) {
         kb.release_key(osc)?;
         kb.press_key(osc)?;
     } else {
