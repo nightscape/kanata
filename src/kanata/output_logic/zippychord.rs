@@ -15,6 +15,47 @@ use std::sync::MutexGuard;
 
 static ZCH: Lazy<Mutex<ZchState>> = Lazy::new(|| Mutex::new(Default::default()));
 
+/// Event log for tuning chord detection against normal typing. Off unless the env var
+/// `KANATA_ZIPPY_LOG` names a file; then each line is `<ms since start>\t<event>`.
+/// It records every typed key, so it is a keylogger: keep the file private.
+static ZLOG: Lazy<Option<(std::fs::File, std::time::Instant)>> = Lazy::new(|| {
+    let path = std::env::var_os("KANATA_ZIPPY_LOG")?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts
+        .open(&path)
+        .unwrap_or_else(|e| panic!("cannot open KANATA_ZIPPY_LOG {path:?}: {e}"));
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch");
+    let log = (file, std::time::Instant::now());
+    zlog_write(&log, format_args!("start\tunix={}", start.as_secs()));
+    Some(log)
+});
+
+fn zlog_write(log: &(std::fs::File, std::time::Instant), event: std::fmt::Arguments) {
+    use std::io::Write;
+    let line = format!("{:.1}\t{event}\n", log.1.elapsed().as_secs_f64() * 1000.0);
+    // One write per line so a line is never split.
+    if let Err(e) = (&log.0).write_all(line.as_bytes()) {
+        log::error!("zippy log write failed: {e}");
+    }
+}
+
+macro_rules! zlog {
+    ($($arg:tt)*) => {
+        if let Some(log) = ZLOG.as_ref() {
+            zlog_write(log, format_args!($($arg)*));
+        }
+    };
+}
+
+fn zlog_key(osc: OsCode) -> String {
+    format!("{osc:?}").trim_start_matches("KEY_").to_lowercase()
+}
+
 pub(crate) fn zch() -> MutexGuard<'static, ZchState> {
     match ZCH.lock() {
         Ok(guard) => guard,
@@ -419,6 +460,7 @@ impl ZchState {
         kb: &mut KbdOut,
         osc: OsCode,
     ) -> Result<(), std::io::Error> {
+        zlog!("P\t{}\t{:?}", zlog_key(osc), self.zchd.zchd_enabled_state);
         // The suppress-space key is a flag that does not participate in chord
         // matching, only recording its held state (like altgr). It passes
         // through with its normal output, so choose a key whose passthrough is
@@ -655,6 +697,21 @@ impl ZchState {
         osc: Option<OsCode>,
         trailing: ZchTrailingSpace,
     ) -> Result<(), std::io::Error> {
+        zlog!(
+            "A\t{}\t{}",
+            self.zchd
+                .zchd_input_keys
+                .zchik_keys()
+                .iter()
+                .map(|&k| zlog_key(k.into()))
+                .collect::<Vec<_>>()
+                .join(" "),
+            a.zch_output
+                .iter()
+                .map(|o| zlog_key(o.osc()))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
         // Any activation supersedes a pending deferred chord.
         self.zchd.zchd_deferred = None;
         // Reuse the longest prefix this activation's output shares with what is
@@ -983,6 +1040,7 @@ impl ZchState {
         kb: &mut KbdOut,
         osc: OsCode,
     ) -> Result<(), std::io::Error> {
+        zlog!("R\t{}\t{:?}", zlog_key(osc), self.zchd.zchd_enabled_state);
         if let ZchSuppressSpaceCfg::Key(k) = self.zch_cfg.zch_cfg_suppress_space
             && osc == k
         {
