@@ -158,6 +158,8 @@ mod vkey_sim_tests;
 #[cfg(feature = "zippychord")]
 mod zippychord_minimizer;
 #[cfg(feature = "zippychord")]
+mod zippychord_real_cfg_tests;
+#[cfg(feature = "zippychord")]
 mod zippychord_sim_tests;
 
 fn simulate<S: AsRef<str>>(cfg: S, sim: S) -> String {

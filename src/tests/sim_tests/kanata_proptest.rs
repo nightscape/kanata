@@ -1329,6 +1329,139 @@ fn arb_roots() -> impl Strategy<Value = Vec<Root>> {
 }
 
 // ---------------------------------------------------------------------------
+// Physical gesture generators: typing vs chording, on absolute-ms timelines.
+// The ranges are meant to be recalibrated from measured typing logs.
+// ---------------------------------------------------------------------------
+
+/// Press-to-press gap of a key that is released before the next press.
+pub(super) const TYPING_GAP_MS: std::ops::RangeInclusive<u16> = 80..=250;
+pub(super) const TYPING_HOLD_MS: std::ops::RangeInclusive<u16> = 50..=120;
+/// How long before its release a rolled key's successor is pressed.
+pub(super) const TYPING_ROLLOVER_OVERLAP_MS: std::ops::RangeInclusive<u16> = 0..=40;
+pub(super) const TYPING_ROLLOVER_PROB: f64 = 0.3;
+/// Max spread between the first and last press (and release) of one chord.
+pub(super) const CHORD_SPREAD_MS: std::ops::RangeInclusive<u16> = 0..=30;
+/// From the last chord press to the first chord release.
+pub(super) const CHORD_HOLD_MS: std::ops::RangeInclusive<u16> = 50..=120;
+pub(super) const CHORD_GAP_MS: std::ops::RangeInclusive<u16> = 400..=800;
+pub(super) const GESTURE_IDLE_MS: u32 = 500;
+
+#[derive(Clone, Debug)]
+pub(super) struct KeyTiming {
+    pub hold: u16,
+    pub gap: u16,
+    pub rollover: Option<u16>,
+}
+
+pub(super) fn arb_key_timing() -> impl Strategy<Value = KeyTiming> {
+    (
+        TYPING_HOLD_MS,
+        TYPING_GAP_MS,
+        prop::option::weighted(TYPING_ROLLOVER_PROB, TYPING_ROLLOVER_OVERLAP_MS),
+    )
+        .prop_map(|(hold, gap, rollover)| KeyTiming {
+            hold,
+            gap,
+            rollover,
+        })
+}
+
+/// Physical input events `(ms, is_press, sim key name)`.
+pub(super) type Timeline = Vec<(u32, bool, String)>;
+
+/// Types `keys` in order from `start`; at most two keys are ever held at once.
+/// Returns the timeline and the time of the last release.
+pub(super) fn typing_timeline(keys: &[(String, KeyTiming)], start: u32) -> (Timeline, u32) {
+    let mut tl = Timeline::new();
+    let mut press = start;
+    let mut prev_release = start;
+    let mut end = start;
+    for (i, (key, tm)) in keys.iter().enumerate() {
+        let release = press + u32::from(tm.hold);
+        tl.push((press, true, key.clone()));
+        tl.push((release, false, key.clone()));
+        end = end.max(release);
+        let next_is_same = keys.get(i + 1).is_some_and(|(k, _)| k == key);
+        let next = match tm.rollover {
+            Some(overlap) if !next_is_same => release - u32::from(overlap),
+            _ => press + u32::from(tm.gap.max(tm.hold + 1)),
+        };
+        assert!(next > press);
+        press = next.max(prev_release + 1);
+        prev_release = release;
+    }
+    (tl, end)
+}
+
+/// One chord gesture over `n` keys (indices): every key is pressed before any is released.
+#[derive(Clone, Debug)]
+pub(super) struct ChordGesture {
+    pub press_order: Vec<usize>,
+    pub press_offsets: Vec<u16>,
+    pub release_order: Vec<usize>,
+    pub release_offsets: Vec<u16>,
+    pub hold: u16,
+}
+
+pub(super) fn arb_chord_gesture(n: usize) -> impl Strategy<Value = ChordGesture> {
+    let idx: Vec<usize> = (0..n).collect();
+    (
+        Just(idx.clone()).prop_shuffle(),
+        prop::collection::vec(CHORD_SPREAD_MS, n),
+        Just(idx).prop_shuffle(),
+        prop::collection::vec(CHORD_SPREAD_MS, n),
+        CHORD_HOLD_MS,
+    )
+        .prop_map(
+            |(press_order, press_offsets, release_order, release_offsets, hold)| ChordGesture {
+                press_order,
+                press_offsets,
+                release_order,
+                release_offsets,
+                hold,
+            },
+        )
+}
+
+/// Returns the timeline and the time of the last release.
+pub(super) fn chord_timeline(keys: &[String], g: &ChordGesture, start: u32) -> (Timeline, u32) {
+    assert_eq!(keys.len(), g.press_order.len());
+    let sorted = |v: &[u16]| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v
+    };
+    let mut tl = Timeline::new();
+    let press_at = sorted(&g.press_offsets);
+    for (&k, &at) in g.press_order.iter().zip(&press_at) {
+        tl.push((start + u32::from(at), true, keys[k].clone()));
+    }
+    let release_start = start + u32::from(*press_at.last().unwrap()) + u32::from(g.hold);
+    let release_at = sorted(&g.release_offsets);
+    for (&k, &at) in g.release_order.iter().zip(&release_at) {
+        tl.push((release_start + u32::from(at), false, keys[k].clone()));
+    }
+    (tl, release_start + u32::from(*release_at.last().unwrap()))
+}
+
+/// Renders a timeline as a sim string (`d:k t:60 u:k ...`) followed by `tail_ms` idle.
+/// Same-ms events keep their push order, except that releases go first.
+pub(super) fn timeline_to_sim(mut tl: Timeline, tail_ms: u32) -> String {
+    tl.sort_by_key(|&(at, is_press, _)| (at, is_press));
+    let mut sim = Vec::new();
+    let mut now = 0;
+    for (at, is_press, key) in tl {
+        if at > now {
+            sim.push(format!("t:{}", at - now));
+            now = at;
+        }
+        sim.push(format!("{}:{key}", if is_press { "d" } else { "u" }));
+    }
+    sim.push(format!("t:{tail_ms}"));
+    sim.join(" ")
+}
+
+// ---------------------------------------------------------------------------
 // SUT
 // ---------------------------------------------------------------------------
 
@@ -1776,6 +1909,31 @@ pub(super) fn net_text(events: &str) -> String {
         }
     }
     out.into_iter().collect()
+}
+
+/// Net output keys from raw `out:↓X`/`out:↑X` events: each key name (prefixed `S-`
+/// while a shift is held), with `BSpace` removing the last one. Unlike `net_text` it
+/// keeps every key name, so it needs no char decoding of layout-specific keycodes.
+pub(super) fn net_keys(events: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut shift = false;
+    for tok in events.split_whitespace() {
+        if let Some(name) = tok.strip_prefix("out:↓") {
+            match name {
+                "LShift" | "RShift" => shift = true,
+                "BSpace" => {
+                    out.pop();
+                }
+                n if shift => out.push(format!("S-{n}")),
+                n => out.push(n.to_string()),
+            }
+        } else if let Some(name) = tok.strip_prefix("out:↑") {
+            if matches!(name, "LShift" | "RShift") {
+                shift = false;
+            }
+        }
+    }
+    out
 }
 
 fn key_to_char(name: &str) -> Option<char> {
