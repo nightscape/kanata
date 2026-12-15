@@ -15,6 +15,9 @@ use std::sync::MutexGuard;
 
 static ZCH: Lazy<Mutex<ZchState>> = Lazy::new(|| Mutex::new(Default::default()));
 
+#[cfg(all(test, feature = "simulated_output"))]
+mod replay_tests;
+
 /// Event log for tuning chord detection against normal typing. Off unless the env var
 /// `KANATA_ZIPPY_LOG` names a file; then each line is `<ms since start>\t<event>`.
 /// It records every typed key, so it is a keylogger: keep the file private.
@@ -120,7 +123,7 @@ enum ZchTrailingSpace {
 /// decision — because the restore replays that output rather than deciding afresh:
 /// what reappears must be exactly the text the followup replaced, or the delete budgets
 /// and `zchd_on_screen` inherit the mismatch.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ZchFollowupUndo {
     /// The chord the followup replaced; re-activating it restores both its word and
     /// its followup map.
@@ -138,7 +141,25 @@ struct ZchFollowupUndo {
     added_trailing_space: bool,
 }
 
-#[derive(Debug, Default)]
+/// A complete chord whose keys are echoed and held, but which has not fired yet.
+#[derive(Debug, Clone)]
+struct ZchDeferred {
+    chord: Arc<ZchChordOutput>,
+    /// Whether the chord came from the followup map, which it must be activated as.
+    is_prioritized: bool,
+    /// The held keys plus the ones the provisional followup consumed, when it is those
+    /// together that complete `chord`.
+    orphan_free_union: Option<ZchInputKeys>,
+    /// Whether to wait for a longer chord until the press deadline.
+    awaits_longer: bool,
+    /// When its last key was pressed, on `zchd_now`'s clock.
+    completed_at: u64,
+    /// Left and right shift as held when its last key was pressed: they capitalize its
+    /// output even if they are released before it fires.
+    shift: (bool, bool),
+}
+
+#[derive(Debug, Default, Clone)]
 struct ZchDynamicState {
     /// Input to compare against configured available chords to output.
     zchd_input_keys: ZchInputKeys,
@@ -156,15 +177,14 @@ struct ZchDynamicState {
     zchd_enabled_state: ZchEnabledState,
     /// A complete chord match whose activation has been *deferred* because the keys
     /// currently held are also a proper subset of a longer chord that could still be
-    /// completed (e.g. `er`->"error" while the keys of `sure` are arriving). Its
-    /// keys are echoed through meanwhile; it fires only if nothing longer completes —
-    /// when the chord deadline expires (`zch_tick`) or the keys start being released
-    /// (`zch_release_key`). A later press that completes a longer chord supersedes it.
+    /// completed (e.g. `er`->"error" while the keys of `sure` are arriving), or because
+    /// they have not yet been held together for `chord-min-overlap`. Its keys are echoed
+    /// through meanwhile; it fires when both waits are over (`zch_tick`) or when its keys
+    /// start being released with the overlap reached (`zch_release_key`). A later press
+    /// that completes a longer chord supersedes it.
     /// This is what prevents over-eager expansion (the visible error->response->sure
     /// churn). See [[zippy-pbt-layout-blindspot]] / ZIPPY_PBT_NOTES.md.
-    /// The flag is whether the chord came from the followup map, which it must
-    /// be activated as.
-    zchd_deferred: Option<(Arc<ZchChordOutput>, bool)>,
+    zchd_deferred: Option<ZchDeferred>,
     /// Is Some when a chord has been activated which has possible follow-up chords.
     /// E.g. dy -> day
     ///      dy 1 -> Monday
@@ -210,6 +230,12 @@ struct ZchDynamicState {
     /// possible; after which if a chord has not been activated, zippychording is disabled. This
     /// state is the counter for this deadline.
     zchd_ticks_until_disable: u16,
+    /// Ticks so far. Unlike the deadlines it does not stop while the layout defers output.
+    zchd_now: u64,
+    /// How long the layout held back the key events it outputs in this tick.
+    zchd_layout_delay: u16,
+    /// When the first of the held keys was pressed, on `zchd_now`'s clock.
+    zchd_first_press_at: u64,
     /// Deadline ticks since the first press of the keys currently held; frozen like the
     /// deadline while the layout defers output.
     zchd_ticks_since_first_press: u16,
@@ -251,11 +277,17 @@ struct ZchDynamicState {
 }
 
 impl ZchDynamicState {
-    /// Returns true when the chord deadline just elapsed with a `deferred` chord
-    /// pending: the caller (`zch_tick`, which has keyboard-output access) must fire it.
-    fn zchd_tick(&mut self, is_caps_word_active: bool, layout_pending: bool) -> bool {
+    /// Returns true when a `deferred` chord has nothing left to wait for: the caller
+    /// (`zch_tick`, which has keyboard-output access) must fire it.
+    fn zchd_tick(
+        &mut self,
+        is_caps_word_active: bool,
+        layout_pending: bool,
+        min_overlap: Option<u8>,
+    ) -> bool {
         const TICKS_UNTIL_FORCE_STATE_RESET: u16 = 10000;
         let mut fire_deferred = false;
+        self.zchd_now += 1;
         self.zchd_ticks_since_state_change += 1;
         self.zchd_is_caps_word_active = is_caps_word_active;
         match self.zchd_enabled_state {
@@ -287,16 +319,15 @@ impl ZchDynamicState {
                 if !layout_pending && self.zchd_ticks_until_disable > 0 {
                     self.zchd_ticks_until_disable = self.zchd_ticks_until_disable.saturating_sub(1);
                     if self.zchd_ticks_until_disable == 0 {
-                        if self.zchd_deferred.is_some() {
+                        if let Some(deferred) = &mut self.zchd_deferred {
                             // Deadline elapsed with a deferred complete chord pending and
-                            // nothing longer completed: fire the deferred chord (the user
-                            // settled on it). Done by `zch_tick`, which has keyboard output.
+                            // nothing longer completed: the user settled on it.
                             // Takes precedence over cancelling a followup left pending by an
                             // earlier chord: the activation needs `zchd_on_screen` and the
                             // delete counter that `zchd_clear_history` drops, and it installs
                             // its own followups, which cancels the pending one.
-                            log::debug!("zippy deadline elapsed->fire deferred chord");
-                            fire_deferred = true;
+                            log::debug!("zippy deadline elapsed->no longer chord");
+                            deferred.awaits_longer = false;
                         } else if self.zchd_prefix == ZchPrefix::Forming {
                             log::debug!("zippy prefix chord deadline elapsed->followups only");
                             self.zchd_prefix = ZchPrefix::FollowupsOnly;
@@ -315,6 +346,8 @@ impl ZchDynamicState {
                         }
                     }
                 }
+                fire_deferred =
+                    !layout_pending && self.zchd_deferred_is_due(self.zchd_now, min_overlap);
             }
             ZchEnabledState::Disabled => {}
         }
@@ -322,6 +355,30 @@ impl ZchDynamicState {
             self.zchd_reset();
         }
         fire_deferred
+    }
+
+    /// When the key event being handled physically happened, on `zchd_now`'s clock.
+    fn zchd_event_at(&self) -> u64 {
+        // Saturating: the delay of a key that passed through `defchordsv2` is 1 tick too long.
+        self.zchd_now.saturating_sub(self.zchd_layout_delay.into())
+    }
+
+    /// Whether at `at` the time since the last press was at least `min_overlap` percent of
+    /// the time since the first press.
+    fn zchd_overlap_reached(&self, d: &ZchDeferred, at: u64, min_overlap: Option<u8>) -> bool {
+        // Macro output is not delayed, so it can overtake a key the layout holds back.
+        let spread = d.completed_at.saturating_sub(self.zchd_first_press_at);
+        let co_held = at.saturating_sub(d.completed_at);
+        min_overlap
+            .map(u64::from)
+            .is_none_or(|p| co_held * (100 - p) >= spread * p)
+    }
+
+    /// Whether a deferred chord had nothing left to wait for at `at`.
+    fn zchd_deferred_is_due(&self, at: u64, min_overlap: Option<u8>) -> bool {
+        self.zchd_deferred
+            .as_ref()
+            .is_some_and(|d| !d.awaits_longer && self.zchd_overlap_reached(d, at, min_overlap))
     }
 
     fn zchd_state_change(&mut self, cfg: &ZchConfig) {
@@ -438,10 +495,13 @@ impl ZchDynamicState {
         is_idle
     }
 
-    fn zchd_press_key(&mut self, osc: OsCode) {
+    fn zchd_press_key(&mut self, osc: OsCode, first_press_is_held: bool) {
         if self.zchd_input_keys.zchik_is_empty() {
             self.zchd_first_pressed_key = Some(osc);
-            self.zchd_ticks_since_first_press = 0;
+            if !first_press_is_held {
+                self.zchd_ticks_since_first_press = 0;
+                self.zchd_first_press_at = self.zchd_event_at();
+            }
         }
         self.zchd_input_keys.zchik_insert(osc);
     }
@@ -489,7 +549,7 @@ impl ZchDynamicState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ZchState {
     /// Dynamic state. Maybe doesn't make sense to separate this from zch_chords and to instead
     /// just flatten the structures.
@@ -499,6 +559,9 @@ pub(crate) struct ZchState {
     zch_chords: Arc<ZchPossibleChords>,
     /// Options to configure behaviour.
     zch_cfg: ZchConfig,
+    /// Input keys and chord of every activation, for the log replay.
+    #[cfg(all(test, feature = "simulated_output"))]
+    zch_activations: Vec<(Vec<u16>, Arc<ZchChordOutput>)>,
 }
 
 impl ZchState {
@@ -516,6 +579,13 @@ impl ZchState {
         osc: OsCode,
     ) -> Result<(), std::io::Error> {
         zlog!("P\t{}\t{:?}", zlog_key(osc), self.zchd.zchd_enabled_state);
+        // The layout can hold back this press until after the chord should have fired.
+        if self
+            .zchd
+            .zchd_deferred_is_due(self.zchd.zchd_event_at(), self.zch_cfg.zch_cfg_min_overlap)
+        {
+            self.zch_fire_deferred(kb)?;
+        }
         self.zchd.zchd_held_keys.zchik_insert(osc);
         // The suppress-space key is a flag that does not participate in chord
         // matching, only recording its held state (like altgr). It passes
@@ -536,6 +606,9 @@ impl ZchState {
                 // be the trailing smart space or the word a followup would rewrite.
                 self.zchd.zchd_smart_space_state = ZchSmartSpaceState::Inactive;
                 self.zchd.zchd_end_followup_on_edit();
+                if self.zch_cfg.zch_cfg_min_overlap.is_some() && self.zchd.zchd_deferred.is_some() {
+                    self.zchd.zchd_soft_reset();
+                }
             }
             _ => {}
         }
@@ -572,6 +645,16 @@ impl ZchState {
             return kb.press_key(osc);
         }
 
+        // After the press deadline a held chord only waits for its overlap: no longer chord
+        // can form, so another key means typing.
+        if self.zch_cfg.zch_cfg_min_overlap.is_some()
+            && self.zchd.zchd_deferred.is_some()
+            && self.zchd.zchd_ticks_until_disable == 0
+        {
+            self.zchd.zchd_soft_reset();
+            return kb.press_key(osc);
+        }
+
         // Zippychording is enabled. Ensure the deadline to disable it if no chord activates is
         // active. A pending followup (a chord already activated and is awaiting its continuation)
         // uses the more forgiving followup deadline; otherwise this is a fresh initial chord.
@@ -582,7 +665,12 @@ impl ZchState {
         };
         self.zchd.zchd_activate_chord_deadline(press_deadline);
         self.zchd.zchd_state_change(&self.zch_cfg);
-        self.zchd.zchd_press_key(osc);
+        // The keys a followup consumed are still held, so the overlap counts from their press.
+        let first_press_is_held =
+            self.zch_cfg.zch_cfg_min_overlap.is_some() && self.zchd.zchd_followup_undo.is_some();
+        self.zchd.zchd_press_key(osc, first_press_is_held);
+        let completed_at = self.zchd.zchd_event_at();
+        let shift = (self.zchd.zchd_is_lsft_active, self.zchd.zchd_is_rsft_active);
 
         // There might be an activation.
         // - delete typed keys
@@ -635,6 +723,18 @@ impl ZchState {
                 .ssm_get_or_is_subset_ksorted(union.zchik_keys())
                 && !orphan_free.zch_output.is_empty()
             {
+                if self.zch_cfg.zch_cfg_min_overlap.is_some() {
+                    self.zchd.zchd_followup_undo = Some(undo);
+                    self.zchd.zchd_deferred = Some(ZchDeferred {
+                        chord: orphan_free,
+                        is_prioritized: false,
+                        orphan_free_union: Some(union),
+                        awaits_longer: false,
+                        completed_at,
+                        shift,
+                    });
+                    return self.zch_echo_key(kb, osc);
+                }
                 return self.zch_correct_to_orphan_free(kb, undo, orphan_free, union);
             }
             self.zchd.zchd_followup_undo = Some(undo);
@@ -676,8 +776,16 @@ impl ZchState {
                         (true, None) => unreachable!("prioritized activation without followups"),
                         (false, _) => self.zch_chords.0.ssm_has_strict_superset_ksorted(keys),
                     };
-                if has_strict_superset {
-                    self.zchd.zchd_deferred = Some((a, is_prioritized_activation));
+                let needs_overlap = self.zch_cfg.zch_cfg_min_overlap.is_some() && keys.len() > 1;
+                if has_strict_superset || needs_overlap {
+                    self.zchd.zchd_deferred = Some(ZchDeferred {
+                        chord: a,
+                        is_prioritized: is_prioritized_activation,
+                        orphan_free_union: None,
+                        awaits_longer: has_strict_superset,
+                        completed_at,
+                        shift,
+                    });
                     self.zch_echo_key(kb, osc)
                 } else {
                     self.zch_activate(
@@ -787,6 +895,9 @@ impl ZchState {
                 .collect::<Vec<_>>()
                 .join(" "),
         );
+        #[cfg(all(test, feature = "simulated_output"))]
+        self.zch_activations
+            .push((self.zchd.zchd_input_keys.zchik_keys().to_vec(), a.clone()));
         // Any activation supersedes a pending deferred chord.
         self.zchd.zchd_deferred = None;
         let is_prefix =
@@ -922,21 +1033,21 @@ impl ZchState {
         } else {
             // Followup chords may consist of an empty output; eventually in the followup
             // chain has an activation output that is not empty. For empty outputs, do not
-            // do any backspacing. A deferred chord is never empty (the over-eager guard
-            // requires a non-empty output), so this branch always has a triggering key.
-            let osc = osc.expect("empty-output activation only happens on a key press");
+            // do any backspacing.
             assert!(
                 !is_prefix || self.zchd.zchd_prior_activation_output_count == 0,
                 "a prefix chord owns only the held keys' echoes"
             );
-            self.zchd.zchd_characters_to_delete_on_next_activation += 1;
             self.zchd.zchd_prior_activation_output_count +=
                 self.zchd.zchd_input_keys.zchik_keys().len() as i16;
             // The input key is echoed through (not an output replacement), so it
-            // is appended to what is on screen.
-            self.zchd.zchd_on_screen.push(ZchOutput::Lowercase(osc));
-            self.zchd.zchd_echo_len += 1;
-            kb.press_key(osc)?;
+            // is appended to what is on screen. A deferred chord echoed it already.
+            if let Some(osc) = osc {
+                self.zchd.zchd_characters_to_delete_on_next_activation += 1;
+                self.zchd.zchd_on_screen.push(ZchOutput::Lowercase(osc));
+                self.zchd.zchd_echo_len += 1;
+                kb.press_key(osc)?;
+            }
         }
 
         self.zchd
@@ -1170,12 +1281,23 @@ impl ZchState {
         }
         // Releasing one of a deferred chord's keys commits to that chord (the user
         // stopped extending it), so fire it now — while all its keys are still held,
-        // before the release is processed. Only a held chord key counts; a modifier
-        // release keeps the chord deferred.
-        if self.zchd.zchd_input_keys.zchik_contains(osc)
-            && let Some((a, is_prioritized)) = self.zchd.zchd_deferred.take()
+        // before the release is processed. Without the overlap the keys were typing. Any
+        // other release keeps the chord deferred.
+        if let Some(d) = &self.zchd.zchd_deferred
+            && d.orphan_free_union
+                .as_ref()
+                .unwrap_or(&self.zchd.zchd_input_keys)
+                .zchik_contains(osc)
         {
-            self.zch_activate(kb, a, is_prioritized, None, ZchTrailingSpace::Decide)?;
+            let at = self.zchd.zchd_event_at();
+            if self
+                .zchd
+                .zchd_overlap_reached(d, at, self.zch_cfg.zch_cfg_min_overlap)
+            {
+                self.zch_fire_deferred(kb)?;
+            } else {
+                self.zchd.zchd_deferred = None;
+            }
         }
         // Releasing a key a provisional followup consumed ends the alternative parse:
         // that key can no longer join a main chord, so the followup's word stands.
@@ -1187,24 +1309,87 @@ impl ZchState {
         {
             self.zchd.zchd_followup_undo = None;
         }
-        self.zchd.zchd_state_change(&self.zch_cfg);
-        self.zchd
-            .zchd_release_key(osc, self.zch_cfg.zch_cfg_ticks_followup_deadline);
+        if self.zchd.zchd_deferred.is_none() {
+            self.zchd.zchd_state_change(&self.zch_cfg);
+            self.zchd
+                .zchd_release_key(osc, self.zch_cfg.zch_cfg_ticks_followup_deadline);
+        }
         kb.release_key(osc)
     }
 
-    /// Tick the zch output state. When the chord deadline elapses with a deferred
-    /// chord pending, fire it here (this path has keyboard-output access).
+    /// Tick the zch output state. A deferred chord that has nothing left to wait for
+    /// fires here (this path has keyboard-output access).
     pub(crate) fn zch_tick(
         &mut self,
         kb: &mut KbdOut,
         is_caps_word_active: bool,
         layout_pending: bool,
     ) -> Result<(), std::io::Error> {
-        if self.zchd.zchd_tick(is_caps_word_active, layout_pending)
-            && let Some((a, is_prioritized)) = self.zchd.zchd_deferred.take()
-        {
-            self.zch_activate(kb, a, is_prioritized, None, ZchTrailingSpace::Decide)?;
+        if self.zchd.zchd_tick(
+            is_caps_word_active,
+            layout_pending,
+            self.zch_cfg.zch_cfg_min_overlap,
+        ) {
+            self.zch_fire_deferred(kb)?;
+        }
+        Ok(())
+    }
+
+    /// The layout reports here, before the key events of a tick, how long it held them back.
+    pub(crate) fn zch_set_layout_delay(&mut self, ticks: u16) {
+        self.zchd.zchd_layout_delay = ticks;
+    }
+
+    fn zch_fire_deferred(&mut self, kb: &mut KbdOut) -> Result<(), std::io::Error> {
+        let deferred = self
+            .zchd
+            .zchd_deferred
+            .take()
+            .expect("only called with a deferred chord");
+        let shift_now = (self.zchd.zchd_is_lsft_active, self.zchd.zchd_is_rsft_active);
+        self.zch_switch_shift(kb, deferred.shift)?;
+        match deferred.orphan_free_union {
+            Some(union) => {
+                let undo = self
+                    .zchd
+                    .zchd_followup_undo
+                    .take()
+                    .expect("releasing a consumed key or typing on drops this chord first");
+                self.zch_correct_to_orphan_free(kb, undo, deferred.chord, union)?;
+            }
+            None => self.zch_activate(
+                kb,
+                deferred.chord,
+                deferred.is_prioritized,
+                None,
+                ZchTrailingSpace::Decide,
+            )?,
+        }
+        self.zch_switch_shift(kb, shift_now)
+    }
+
+    fn zch_switch_shift(
+        &mut self,
+        kb: &mut KbdOut,
+        (lsft, rsft): (bool, bool),
+    ) -> Result<(), std::io::Error> {
+        for (osc, active, wanted) in [
+            (
+                OsCode::KEY_LEFTSHIFT,
+                &mut self.zchd.zchd_is_lsft_active,
+                lsft,
+            ),
+            (
+                OsCode::KEY_RIGHTSHIFT,
+                &mut self.zchd.zchd_is_rsft_active,
+                rsft,
+            ),
+        ] {
+            match (std::mem::replace(active, wanted), wanted) {
+                (false, true) => kb.press_key(osc)?,
+                (true, false) => kb.release_key(osc)?,
+                _ => {}
+            }
         }
         Ok(())
     }

@@ -53,8 +53,8 @@ user's typing logs. A rolled pair can be pressed as little as 10 ms apart
 - `zippy_real_cfg_typing_is_literal_spec` — **INTENTIONALLY RED**. Typing yields exactly the
   typed text. Today's rules decide by timing alone (idle re-enable, then all keys within the
   chord deadline), so a rolled pair after a pause (`able` → `abwell  `) is indistinguishable
-  from a chord. This is the executable spec for a future rule that tells chords from typing
-  by co-hold duration or release order; do not narrow it.
+  from a chord. This is the executable spec for telling chords from typing; do not narrow
+  it.
 - `zippy_real_cfg_typing_is_literal_now` — **GREEN**. The same property minus the streams the
   current rules allow to chord, as named predicates: `rolls_into_chord_after_idle` (a key
   after idle-reactivate-time of no key activity, next key within the chord deadline) and
@@ -67,6 +67,32 @@ user's typing logs. A rolled pair can be pressed as little as 10 ms apart
   chords (`o` then `auth` → `oauth `), which get their own generator arm because they are
   only 23 of 479 followup pairs. Static examples: `in` then `fo` → `info `; ` a`, then
   `o` held into `bo`, then `th` → `a both `.
+
+### `chord-min-overlap`
+A complete multi-key chord stays in `zchd_deferred` until `co_held / (spread + co_held)`
+reaches the configured percentage; it then fires from `zch_tick` or on release. Below it the
+keys are typing. `spread` runs from the first press of the keys that are held, also when a
+provisional followup consumed some of them. Both are physical times: `Layout::output_delay`
+tells zippy how long a tap-hold held an event back. Only a release of one of the chord's own
+keys ends the wait, and the shift state at the last press capitalizes the output.
+- `kanata_proptest::zippy_overlap_uses_physical_key_times` — **GREEN**, not ignored. Any subset
+  of the keys (incl. space) as tap-hold, exact threshold, optionally the key of an earlier
+  followup still held and then released, shift released early, or a further key pressed.
+- `zippy_real_cfg_overlap_edge` — **GREEN**. Chords and multi-key followups, 2 ms either side
+  of the threshold, and held without any release. Like chording and rolls it also runs with
+  the typing layer's space replaced by the config's tap-hold space.
+- The state-machine PBT, chording, typing, roll and held-over tests also generate the option;
+  chord gestures are held long enough to reach it, so the oracles do not change.
+- `zippy_real_cfg_typing_is_literal_spec` stays RED with the option: a generated roll can
+  have 10 ms spread and 40 ms overlap (80 %). Of 300 generated typing streams, 17 chord
+  without the option, 4 at 50 and 1 at 60 to 80.
+
+### Log replay (`src/kanata/output_logic/zippychord/replay_tests.rs`)
+`zippy_replay_fidelity` and `zippy_replay_sweep` replay a `KANATA_ZIPPY_LOG` file into the
+zippy layer (`ZIPPY_REPLAY_LOG`, `ZIPPY_REAL_CFG`; `--ignored --nocapture`). The log holds
+everything the user typed: the tests print counts only, and no excerpt belongs in this repo.
+The sweep compares each setting with the baseline per gesture and takes the baseline state
+over after a gesture that differs, because the user's reaction no longer fits from there on.
 
 ## Bug surfaced & FIXED: mid-word chords after idle re-enable or a prefix chord
 Hardware log: typing `resources` gave `resyou rces`.

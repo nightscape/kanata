@@ -143,6 +143,11 @@ pub(super) fn zippy_is_idle() -> bool {
     }
 }
 
+pub(super) fn zippy_set_layout_delay(_ticks: u16) {
+    #[cfg(feature = "zippychord")]
+    zch().zch_set_layout_delay(_ticks);
+}
+
 pub(super) fn zippy_tick(
     _kb: &mut KbdOut,
     _caps_word_is_active: bool,

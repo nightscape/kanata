@@ -4,11 +4,14 @@
 //! An executable specification for zippychord's typing/chording separation:
 //! - `zippy_real_cfg_typing_is_literal_spec`: typing-shaped input (words, rollover of
 //!   at most two keys) yields exactly the typed text, i.e. no chord fires. Intentionally
-//!   RED: timing alone (idle re-enable + chord deadline) cannot tell a rolled pair after
-//!   a pause from a chord; it is the spec for a future co-hold/release detection rule.
+//!   RED without `chord-min-overlap`: idle re-enable and the chord deadline cannot tell a
+//!   rolled pair after a pause from a chord. The option removes most failures, but a
+//!   generated roll can overlap as long as a chord does.
 //! - `zippy_real_cfg_typing_is_literal_now`: the same, minus the typing streams in which
 //!   the current rules allow a chord (`rolls_into_chord_after_idle`,
-//!   `may_complete_prefix_followup`).
+//!   `may_complete_prefix_followup`), for any `chord-min-overlap`.
+//! - `zippy_real_cfg_overlap_edge`: the same presses are typing when released just before
+//!   `chord-min-overlap` is reached, and the chord just after it or while still held.
 //! - `zippy_real_cfg_chording_expands`: chord-shaped input (all keys held at once,
 //!   any press order, small spread) yields each chord's output plus the smart space,
 //!   also when a followup completes a chord (incl. an empty-output prefix chord).
@@ -18,14 +21,14 @@
 //! Both are `#[ignore]`d because they need the external config.
 
 use super::kanata_proptest::{
-    CHORD_GAP_MS, Cap, FOLLOWUP_GAP_MS, GESTURE_IDLE_MS, InvCtx, Timeline, arb_chord_gesture,
-    arb_key_timing, capset, chord_timeline, net_keys, run_invariants, timeline_to_sim,
-    typing_timeline, typing_times,
+    CHORD_GAP_MS, CHORD_HOLD_MS, CHORD_SPREAD_MS, Cap, ChordGesture, FOLLOWUP_GAP_MS,
+    GESTURE_IDLE_MS, InvCtx, Timeline, arb_chord_gesture, arb_key_timing, capset, chord_timeline,
+    net_keys, overlap_ms, run_invariants, timeline_to_sim, typing_timeline, typing_times,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use rustc_hash::FxHashMap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -132,6 +135,20 @@ struct Typing {
     sim: String,
 }
 
+/// The same presses released just before and just after the overlap is reached, and not
+/// released at all.
+#[derive(Debug)]
+struct OverlapEdge {
+    percent: u8,
+    taphold_space: bool,
+    released_before: Option<String>,
+    released_after: String,
+    /// Absent if it would hold the tap-hold space past its timeout.
+    still_held: Option<String>,
+    typed: String,
+    expanded: String,
+}
+
 struct RealCfg {
     cfg: String,
     files: FxHashMap<String, String>,
@@ -198,8 +215,9 @@ fn load_real_cfg() -> RealCfg {
         is_word(keys) && seen.len() == keys.len()
     };
     let letters = |o: &str| o.chars().all(|c| c.is_ascii_alphabetic() || c == ' ');
-    // A followup line also defines its root; without a line of its own that root is a
-    // prefix chord with empty output.
+    // A followup line also defines its root; without a line of its own (`opt ns` has one in
+    // `top`) that root is a prefix chord with empty output.
+    let key_set = |keys: &str| keys.chars().collect::<BTreeSet<_>>();
     let mut roots: Vec<(&str, &str)> = entries
         .iter()
         .map(|(i, _)| {
@@ -212,7 +230,7 @@ fn load_real_cfg() -> RealCfg {
                 r,
                 entries
                     .iter()
-                    .find(|(i, _)| *i == r)
+                    .find(|(i, _)| !i.trim_start().contains(' ') && key_set(i) == key_set(r))
                     .map_or("", |(_, o)| *o),
             )
         })
@@ -271,6 +289,51 @@ fn with_recorded_timers(cfg: &str) -> String {
         cfg.replace_range(span, &value.to_string());
     }
     cfg
+}
+
+const MIN_OVERLAP: &str = "chord-min-overlap";
+
+/// `cfg` with `chord-min-overlap` set to `percent`, or absent.
+fn with_min_overlap(cfg: &str, percent: Option<u8>) -> String {
+    let mut cfg = cfg.to_string();
+    if cfg[cfg.find("(defzippy").unwrap()..].contains(MIN_OVERLAP) {
+        let value = zippy_setting_span(&cfg, MIN_OVERLAP);
+        let name = cfg[..value.start].rfind(MIN_OVERLAP).unwrap();
+        cfg.replace_range(name..value.end, "");
+    }
+    if let Some(p) = percent {
+        let end = zippy_setting_span(&cfg, "on-first-press-chord-deadline").end;
+        cfg.insert_str(end, &format!(" {MIN_OVERLAP} {p}"));
+    }
+    cfg
+}
+
+/// `cfg` with the typing layer's space on the config's tap-hold for it, so that the layout
+/// holds back the keys of leading-space chords.
+fn with_taphold_space(cfg: &str, taphold: bool) -> String {
+    let mut cfg = cfg.to_string();
+    if taphold {
+        let layer = cfg.find(&format!("(deflayer {TYPING_LAYER}")).unwrap();
+        let space = layer + cfg[layer..].find(" spc ").unwrap() + 1;
+        cfg.replace_range(space..space + 3, "@spm");
+    }
+    cfg
+}
+
+/// Absent, or a value that every generated chord gesture reaches.
+fn arb_reached_overlap() -> impl Strategy<Value = Option<u8>> {
+    let max = (1..=99)
+        .rev()
+        .find(|&p| {
+            overlap_ms(u32::from(*CHORD_SPREAD_MS.end()), p) + TIMER_MARGIN_MS
+                <= u32::from(*CHORD_HOLD_MS.start())
+        })
+        .unwrap();
+    prop::option::of(1..=max)
+}
+
+fn arb_any_overlap() -> impl Strategy<Value = Option<u8>> {
+    prop::option::weighted(0.75, 1u8..=99)
 }
 
 fn layer_tokens<'a>(cfg: &'a str, head: &str) -> Vec<&'a str> {
@@ -413,12 +476,135 @@ impl RealCfg {
     }
 
     /// Narrowing: a key typed after idle and the next key pressed within the chord
-    /// deadline may form a main chord under today's rules.
-    fn rolls_into_chord_after_idle(&self, t: &Typing) -> bool {
+    /// deadline may form a main chord, if the two keys overlap by `min_overlap`.
+    fn rolls_into_chord_after_idle(&self, t: &Typing, min_overlap: Option<u8>) -> bool {
         (0..t.times.len() - 1).any(|i| {
+            let ((press, release), (next_press, next_release)) = (t.times[i], t.times[i + 1]);
+            let spread = next_press - press;
+            let reaches_overlap = min_overlap.is_none_or(|p| {
+                release.min(next_release) + TIMER_MARGIN_MS
+                    >= next_press + overlap_ms(spread.saturating_sub(TIMER_MARGIN_MS), p)
+            });
             self.idle_before(t, i)
-                && t.times[i + 1].0 - t.times[i].0 <= self.chord_deadline + TIMER_MARGIN_MS
+                && spread <= self.chord_deadline + TIMER_MARGIN_MS
+                && reaches_overlap
         })
+    }
+
+    /// Whether some root chord of the file needs more keys on top of `keys`.
+    fn is_extendable(&self, keys: &[char]) -> bool {
+        self.files["./chords.tsv"].lines().any(|l| {
+            let lead = usize::from(l.starts_with(' '));
+            let end = l[lead..].find([' ', '\t']).map_or(l.len(), |e| e + lead);
+            let root: BTreeSet<char> = l[..end].chars().collect();
+            root.len() > keys.len() && keys.iter().all(|k| root.contains(k))
+        })
+    }
+
+    /// A multi-key chord, or a multi-key followup after its root, around the moment it
+    /// reaches a random `chord-min-overlap`.
+    fn arb_overlap_edge(&'static self) -> impl Strategy<Value = OverlapEdge> {
+        let targets: Vec<(usize, Option<usize>)> = (0..self.chords.len())
+            .flat_map(|i| {
+                let c = &self.chords[i];
+                (c.keys.len() > 1 && !c.output.is_empty())
+                    .then_some((i, None))
+                    .into_iter()
+                    .chain(
+                        (0..c.followups.len())
+                            .filter(|&j| c.followups[j].0.len() > 1)
+                            .map(move |j| (i, Some(j))),
+                    )
+            })
+            .collect();
+        prop::sample::select(targets)
+            .prop_flat_map(move |(i, j)| {
+                let c = &self.chords[i];
+                let n = j.map_or(c.keys.len(), |j| c.followups[j].0.len());
+                (
+                    Just((i, j)),
+                    arb_chord_gesture(c.keys.len()),
+                    FOLLOWUP_GAP_MS,
+                    arb_chord_gesture(n),
+                    1u8..=90,
+                    any::<bool>(),
+                )
+            })
+            .prop_map(
+                move |((i, j), mut root, gap, mut last, percent, taphold_space)| {
+                    let widest = u32::from(*CHORD_SPREAD_MS.end());
+                    root.hold = root
+                        .hold
+                        .max((overlap_ms(widest, percent) + TIMER_MARGIN_MS) as u16);
+                    let c = &self.chords[i];
+                    let typed = |keys: &[char], g: &ChordGesture| -> String {
+                        g.press_order.iter().map(|&k| keys[k]).collect()
+                    };
+                    let spaced = |o: &str| {
+                        if o.is_empty() || o.ends_with(' ') {
+                            o.to_string()
+                        } else {
+                            format!("{o} ")
+                        }
+                    };
+                    let (keys, output) = j.map_or((&c.keys, &c.output), |j| {
+                        (&c.followups[j].0, &c.followups[j].1)
+                    });
+                    let (mut tl, mut start, mut before) =
+                        (Timeline::new(), GESTURE_IDLE_MS, String::new());
+                    if j.is_some() {
+                        let root_end;
+                        (tl, root_end) = chord_timeline(&self.phys_keys(&c.keys), &root, start);
+                        start = root_end + u32::from(gap) + c.keys.len() as u32;
+                        before = if c.output.is_empty() {
+                            typed(&c.keys, &root)
+                        } else {
+                            spaced(&c.output)
+                        };
+                    }
+                    last = last.with_distinct_times();
+                    let offsets = &last.press_offsets;
+                    let spread =
+                        u32::from(offsets.iter().max().unwrap() - offsets.iter().min().unwrap());
+                    let threshold = overlap_ms(spread, percent);
+                    let mut sim_held = |hold: u32| {
+                        last.hold = hold as u16;
+                        let (part, _) = chord_timeline(&self.phys_keys(keys), &last, start);
+                        tl.iter().cloned().chain(part).collect::<Timeline>()
+                    };
+                    let press_only = |tl: Timeline| -> Timeline {
+                        let last_press = tl.iter().filter(|e| e.1).map(|e| e.0).max().unwrap();
+                        tl.into_iter().filter(|e| e.0 <= last_press).collect()
+                    };
+                    let waits_for_longer = j.is_some() || self.is_extendable(keys);
+                    let deadline = if waits_for_longer {
+                        self.chord_deadline.max(self.followup_deadline)
+                    } else {
+                        0
+                    };
+                    // Up to here the longest gesture releases space before its 200 ms timeout.
+                    let taphold_space = taphold_space && percent <= 70;
+                    OverlapEdge {
+                        percent,
+                        taphold_space,
+                        released_before: (threshold > TIMER_MARGIN_MS).then(|| {
+                            timeline_to_sim(sim_held(threshold - TIMER_MARGIN_MS), GESTURE_IDLE_MS)
+                        }),
+                        released_after: timeline_to_sim(
+                            sim_held(threshold + TIMER_MARGIN_MS),
+                            GESTURE_IDLE_MS,
+                        ),
+                        still_held: (!taphold_space).then(|| {
+                            timeline_to_sim(
+                                press_only(sim_held(1)),
+                                threshold.max(deadline) + TIMER_MARGIN_MS,
+                            )
+                        }),
+                        typed: format!("{before}{}", typed(keys, &last)),
+                        expanded: spaced(output),
+                    }
+                },
+            )
     }
 
     /// Narrowing: after a single-key prefix chord (empty output, with followups) typed
@@ -442,9 +628,10 @@ impl RealCfg {
     /// Runs `sim` and checks the output-key invariants; returns the raw output events.
     fn check_well_formed(&self, cfg: &str, sim: &str) -> Result<String, TestCaseError> {
         let raw = super::simulate_with_file_content(cfg, sim, self.files.clone());
+        let count = |kind| sim.split(' ').filter(|e| e.starts_with(kind)).count();
         let ctx = InvCtx {
             events: &raw,
-            quiescent: true,
+            quiescent: count("d:") == count("u:"),
             step_events: "",
             prev_text: "",
             corrective: false,
@@ -764,14 +951,14 @@ fn run<T: std::fmt::Debug>(
     examples: &[(&str, &str)],
     strategy: impl Strategy<Value = T>,
     cases: u32,
-    case: impl Fn(&T) -> (&str, &str),
+    case: impl Fn(&T) -> (String, &str, &str),
 ) {
     let cfg = real_cfg();
     let failed: Vec<String> = examples
         .iter()
         .filter_map(|(sim, text)| {
-            cfg.check_produces(&with_recorded_timers(&cfg.cfg), sim, text)
-                .err()
+            let recorded = with_min_overlap(&with_recorded_timers(&cfg.cfg), None);
+            cfg.check_produces(&recorded, sim, text).err()
         })
         .map(|e| e.to_string())
         .collect();
@@ -788,8 +975,8 @@ fn run<T: std::fmt::Debug>(
         ..Config::default()
     });
     if let Err(e) = runner.run(&strategy, |v| {
-        let (sim, text) = case(&v);
-        cfg.check_produces(&cfg.cfg, sim, text)
+        let (kbd, sim, text) = case(&v);
+        cfg.check_produces(&kbd, sim, text)
     }) {
         panic!("{e}");
     }
@@ -802,10 +989,10 @@ impl std::fmt::Debug for Typing {
 }
 
 #[test]
-#[ignore = "needs ZIPPY_REAL_CFG; RED until chords are told from typing by more than timing"]
+#[ignore = "needs ZIPPY_REAL_CFG; RED: a roll can overlap as long as a chord"]
 fn zippy_real_cfg_typing_is_literal_spec() {
     run(TYPING_SPEC_EXAMPLES, real_cfg().arb_typing(), 64, |t| {
-        (&t.sim, &t.text)
+        (with_min_overlap(&real_cfg().cfg, None), &t.sim, &t.text)
     });
 }
 
@@ -813,15 +1000,46 @@ fn zippy_real_cfg_typing_is_literal_spec() {
 #[ignore = "needs ZIPPY_REAL_CFG"]
 fn zippy_real_cfg_typing_is_literal_now() {
     let cfg = real_cfg();
-    let strategy = cfg
-        .arb_typing()
-        .prop_filter("rolls_into_chord_after_idle", |t| {
-            !cfg.rolls_into_chord_after_idle(t)
+    let strategy = (cfg.arb_typing(), arb_any_overlap())
+        .prop_filter("rolls_into_chord_after_idle", |(t, p)| {
+            !cfg.rolls_into_chord_after_idle(t, *p)
         })
-        .prop_filter("may_complete_prefix_followup", |t| {
+        .prop_filter("may_complete_prefix_followup", |(t, _)| {
             !cfg.may_complete_prefix_followup(t)
         });
-    run(TYPING_NOW_EXAMPLES, strategy, 256, |t| (&t.sim, &t.text));
+    run(TYPING_NOW_EXAMPLES, strategy, 256, |(t, p)| {
+        (with_min_overlap(&cfg.cfg, *p), &t.sim, &t.text)
+    });
+}
+
+/// `chord-min-overlap` at its edge: typing just before it, the chord just after it, and
+/// also without any release.
+#[test]
+#[ignore = "needs ZIPPY_REAL_CFG"]
+fn zippy_real_cfg_overlap_edge() {
+    let cfg = real_cfg();
+    let mut runner = TestRunner::new(Config {
+        cases: 256,
+        max_shrink_iters: 4096,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    if let Err(e) = runner.run(&cfg.arb_overlap_edge(), |e| {
+        let kbd = with_min_overlap(
+            &with_taphold_space(&cfg.cfg, e.taphold_space),
+            Some(e.percent),
+        );
+        if let Some(sim) = &e.released_before {
+            cfg.check_produces(&kbd, sim, &e.typed)?;
+        }
+        cfg.check_produces(&kbd, &e.released_after, &e.expanded)?;
+        if let Some(sim) = &e.still_held {
+            cfg.check_produces(&kbd, sim, &e.expanded)?;
+        }
+        Ok(())
+    }) {
+        panic!("{e}");
+    }
 }
 
 /// Keeping a key of a finished chord or followup held into a prefix chord has no simple
@@ -836,8 +1054,9 @@ fn zippy_real_cfg_held_over_is_well_formed() {
         failure_persistence: None,
         ..Config::default()
     });
-    if let Err(e) = runner.run(&cfg.arb_held_over(), |sim| {
-        cfg.check_well_formed(&cfg.cfg, &sim).map(|_| ())
+    if let Err(e) = runner.run(&(cfg.arb_held_over(), arb_any_overlap()), |(sim, p)| {
+        cfg.check_well_formed(&with_min_overlap(&cfg.cfg, p), &sim)
+            .map(|_| ())
     }) {
         panic!("{e}");
     }
@@ -854,9 +1073,14 @@ fn zippy_real_cfg_rolls_are_well_formed() {
         failure_persistence: None,
         ..Config::default()
     });
-    if let Err(e) = runner.run(&cfg.arb_roll(), |sim| {
-        cfg.check_well_formed(&cfg.cfg, &sim).map(|_| ())
-    }) {
+    if let Err(e) = runner.run(
+        &(cfg.arb_roll(), arb_any_overlap(), any::<bool>()),
+        |(sim, p, taphold_space)| {
+            let kbd = with_taphold_space(&cfg.cfg, taphold_space);
+            cfg.check_well_formed(&with_min_overlap(&kbd, p), &sim)
+                .map(|_| ())
+        },
+    ) {
         panic!("{e}");
     }
 }
@@ -868,8 +1092,10 @@ fn zippy_real_cfg_held_over_sweep() {
     let shapes = cfg.held_over_shapes();
     let failed: Vec<String> = shapes
         .iter()
-        .filter_map(|(what, sim)| {
-            std::panic::catch_unwind(|| cfg.check_well_formed(&cfg.cfg, sim))
+        .flat_map(|(what, sim)| [None, Some(50)].map(|p| (what, sim, p)))
+        .filter_map(|(what, sim, p)| {
+            let kbd = with_min_overlap(&cfg.cfg, p);
+            std::panic::catch_unwind(|| cfg.check_well_formed(&kbd, sim))
                 .map_err(|p| {
                     p.downcast_ref::<&str>()
                         .map(|s| s.to_string())
@@ -878,7 +1104,7 @@ fn zippy_real_cfg_held_over_sweep() {
                 })
                 .and_then(|r| r.map(|_| ()).map_err(|e| e.to_string()))
                 .err()
-                .map(|e| format!("{what}: {e}\n  sim: {sim}"))
+                .map(|e| format!("{what}, overlap {p:?}: {e}\n  sim: {sim}"))
         })
         .collect();
     println!(
@@ -891,7 +1117,7 @@ fn zippy_real_cfg_held_over_sweep() {
     );
     assert!(
         failed.is_empty(),
-        "{} of {} held-over shapes failed:\n{}",
+        "{} failures in {} held-over shapes:\n{}",
         failed.len(),
         shapes.len(),
         failed.join("\n")
@@ -903,8 +1129,15 @@ fn zippy_real_cfg_held_over_sweep() {
 fn zippy_real_cfg_chording_expands() {
     run(
         CHORDING_EXAMPLES,
-        real_cfg().arb_chording(),
+        (
+            real_cfg().arb_chording(),
+            arb_reached_overlap(),
+            any::<bool>(),
+        ),
         256,
-        |(sim, text)| (sim, text),
+        |((sim, text), p, taphold_space)| {
+            let kbd = with_taphold_space(&real_cfg().cfg, *taphold_space);
+            (with_min_overlap(&kbd, *p), sim, text)
+        },
     );
 }

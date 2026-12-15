@@ -181,6 +181,10 @@ struct ModelCfg {
     followup_deadline: u16,
     #[serde(default = "default_wait")]
     wait: u16,
+    /// `chord-min-overlap`. Chord gestures are held until they reach it, so it never
+    /// changes the predicted text.
+    #[serde(default)]
+    min_overlap: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------
@@ -332,10 +336,14 @@ impl KanataModel {
                 k.tap_out, k.hold_out
             ));
         }
+        let overlap = self
+            .cfg
+            .min_overlap
+            .map_or(String::new(), |p| format!(" chord-min-overlap {p}"));
         format!(
             "(defsrc {src})(deflayer base {lay})(defzippy file \
              on-first-press-chord-deadline {} followup-chord-deadline {} \
-             idle-reactivate-time {} smart-space {ss}{suppress})",
+             idle-reactivate-time {} smart-space {ss}{suppress}{overlap})",
             self.cfg.chord_deadline, self.cfg.followup_deadline, self.cfg.wait
         )
     }
@@ -1230,13 +1238,19 @@ fn arb_cfg() -> impl Strategy<Value = ModelCfg> {
         //  - wait > 250: above the tap-hold settle (TH_HOLD_TIMEOUT + 50), so a tap
         //    cannot re-enable zippy mid-gesture and desync the coarse oracle.
         let timers = (50u16..=100, 50u16..=150, 300u16..=600);
-        (suppress, timers).prop_map(
-            move |(suppress_space, (chord_deadline, followup_deadline, wait))| ModelCfg {
-                smart_space,
-                suppress_space,
-                chord_deadline,
-                followup_deadline,
-                wait,
+        // At 85 % the longest gesture (35 ticks) is held 199 ticks: below `wait`, so a
+        // passthrough gesture cannot re-enable zippy before its release.
+        let min_overlap = prop::option::of(1u8..=85);
+        (suppress, timers, min_overlap).prop_map(
+            move |(suppress_space, (chord_deadline, followup_deadline, wait), min_overlap)| {
+                ModelCfg {
+                    smart_space,
+                    suppress_space,
+                    chord_deadline,
+                    followup_deadline,
+                    wait,
+                    min_overlap,
+                }
             },
         )
     })
@@ -1429,6 +1443,19 @@ pub(super) fn arb_chord_gesture(n: usize) -> impl Strategy<Value = ChordGesture>
                 hold,
             },
         )
+}
+
+impl ChordGesture {
+    /// The layout takes one event per tick, so same-ms events would blur a timing edge:
+    /// presses get distinct times, and the first release comes exactly `hold` after them.
+    pub(super) fn with_distinct_times(mut self) -> Self {
+        for offsets in [&mut self.press_offsets, &mut self.release_offsets] {
+            offsets.sort_unstable();
+            let first = offsets[0];
+            (0u16..).zip(offsets).for_each(|(i, o)| *o = *o - first + i);
+        }
+        self
+    }
 }
 
 /// Returns the timeline and the time of the last release.
@@ -2137,7 +2164,17 @@ impl StateMachineTest for Sut {
             }
             KanataTransition::OrphanFreeRoll { events, .. }
             | KanataTransition::ChordExpansion { events, .. } => {
-                for (delay, action) in events {
+                let presses = KanataTransition::press_order(events).len();
+                let spread: u32 = events[1..presses]
+                    .iter()
+                    .map(|(delay, _)| u32::from(*delay) + 1)
+                    .sum();
+                for (i, (delay, action)) in events.iter().enumerate() {
+                    if let (true, Some(p)) = (i == presses, ref_state.cfg.min_overlap) {
+                        let p = u32::from(p);
+                        k.tick_ms((spread * p).div_ceil(100 - p).into(), &None)
+                            .unwrap();
+                    }
                     if *delay > 0 {
                         k.tick_ms(*delay as u128, &None).unwrap();
                     }
@@ -2337,6 +2374,7 @@ mod reference_tests {
                 chord_deadline: DEADLINE,
                 followup_deadline: DEADLINE,
                 wait: WAIT,
+                min_overlap: None,
             },
             roots,
             taphold: vec![],
@@ -3237,4 +3275,242 @@ mod catalog_selection_tests {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// `chord-min-overlap` on physical key times: a chord fires when its own keys were held
+// together for long enough, whatever the layout delays and whichever other key is released.
+// ---------------------------------------------------------------------------
+
+const OVERLAP_CHORDS: &str = "\nou\tyou\n n\tno\nth\tthe\nth s\tthese\nnr\tnor\nnrt\tnorth\n";
+const OVERLAP_KEYS: &[char] = &['o', 'u', 'n', 'r', 't', 'h', 's', ' '];
+
+fn overlap_cfg(taphold: &[char], min_overlap: Option<u8>) -> String {
+    let keys: String = OVERLAP_KEYS
+        .iter()
+        .map(|&k| {
+            let name = key_token(k);
+            if taphold.contains(&k) {
+                format!(" (tap-hold 200 200 {name} rctl)")
+            } else {
+                format!(" {name}")
+            }
+        })
+        .collect();
+    let src: String = OVERLAP_KEYS
+        .iter()
+        .map(|&k| format!(" {}", key_token(k)))
+        .collect();
+    let overlap = min_overlap.map_or(String::new(), |p| format!("chord-min-overlap {p}"));
+    format!(
+        "(defsrc lsft{src})(deflayer base lsft{keys})(defzippy file \
+         on-first-press-chord-deadline 50 followup-chord-deadline 300 \
+         idle-reactivate-time 100 smart-space full {overlap})"
+    )
+}
+
+fn key_token(c: char) -> String {
+    if c == ' ' { "spc".into() } else { c.into() }
+}
+
+/// Ticks a chord must be held after its last press to reach `percent` overlap.
+pub(super) fn overlap_ms(spread: u32, percent: u8) -> u32 {
+    let p = u32::from(percent);
+    (spread * p).div_ceil(100 - p)
+}
+
+/// One chord gesture, optionally while the key of an earlier followup is still held and
+/// with shift released at any time after the last press.
+#[derive(Clone, Debug)]
+struct OverlapCase {
+    taphold: Vec<char>,
+    min_overlap: Option<u8>,
+    chord: (&'static str, &'static str),
+    gesture: ChordGesture,
+    /// `(press before the chord, release after its last press)` of the followup key `s`.
+    foreign: Option<(u32, u32)>,
+    /// Release after the last press.
+    shift: Option<u32>,
+    /// Press of `h`, which no chord here takes, after the last press and before any release.
+    next: Option<u32>,
+}
+
+fn arb_overlap_case() -> impl Strategy<Value = OverlapCase> {
+    (
+        prop::sample::subsequence(OVERLAP_KEYS, 0..=OVERLAP_KEYS.len()),
+        prop::option::weighted(0.8, 1u8..=85),
+        prop::sample::select(&[("ou", "you"), (" n", "no"), ("nr", "nor")][..]),
+        arb_chord_gesture(2),
+        1u16..=80,
+        prop::option::of((3u32..=12, 1u32..=60)),
+        prop::option::of(1u32..=60),
+        prop::option::of(1u32..=80),
+    )
+        .prop_map(
+            |(taphold, min_overlap, chord, mut gesture, hold, foreign, shift, next)| {
+                gesture.hold = hold;
+                OverlapCase {
+                    taphold,
+                    min_overlap,
+                    chord,
+                    gesture: gesture.with_distinct_times(),
+                    foreign,
+                    shift,
+                    // `nr` waits for `nrt`, so there `h` is typing whatever the overlap.
+                    next: next.filter(|&n| n < u32::from(hold) && chord.0 != "nr"),
+                }
+            },
+        )
+}
+
+impl OverlapCase {
+    /// The sim and the output keys it must produce.
+    fn sim_and_keys(&self) -> (String, Vec<String>) {
+        let name = |k: char| key_token(k);
+        let mut tl = Timeline::new();
+        let mut start = GESTURE_IDLE_MS;
+        let mut typed = String::new();
+        if self.foreign.is_some() {
+            tl = vec![
+                (start, true, name('t')),
+                (start + 1, true, name('h')),
+                (start + 30, false, name('t')),
+                (start + 31, false, name('h')),
+            ];
+            start += 100;
+            typed.push_str("these ");
+        }
+        let keys: Vec<char> = self.chord.0.chars().collect();
+        let names: Vec<String> = keys.iter().map(|&k| name(k)).collect();
+        tl.extend(chord_timeline(&names, &self.gesture, start).0);
+        let last_press = start + u32::from(*self.gesture.press_offsets.last().unwrap());
+        let mut first_press = start;
+        if let Some((before, after)) = self.foreign {
+            first_press = start - before;
+            tl.push((first_press, true, name('s')));
+            tl.push((last_press + after, false, name('s')));
+        }
+        if let Some(after) = self.shift {
+            tl.push((start - 1, true, "lsft".into()));
+            tl.push((last_press + after, false, "lsft".into()));
+        }
+        if let Some(after) = self.next {
+            tl.push((last_press + after, true, name('h')));
+            tl.push((last_press + after + 60, false, name('h')));
+        }
+        let co_held = self.next.unwrap_or(u32::from(self.gesture.hold));
+        let fires = self
+            .min_overlap
+            .is_none_or(|p| co_held >= overlap_ms(last_press - first_press, p));
+        let shifted_if = |shift: bool, c: char| {
+            if shift {
+                format!("S-{}", sim_key_name(c))
+            } else {
+                sim_key_name(c)
+            }
+        };
+        let shifted = |c| shifted_if(self.shift.is_some(), c);
+        let mut want: Vec<String> = typed.chars().map(sim_key_name).collect();
+        if fires {
+            let mut out = self.chord.1.chars();
+            want.push(shifted(out.next().unwrap()));
+            want.extend(out.map(sim_key_name));
+            want.push(sim_key_name(' '));
+        } else {
+            want.extend(self.gesture.press_order.iter().map(|&i| shifted(keys[i])));
+        }
+        if let Some(next) = self.next {
+            want.push(shifted_if(self.shift.is_some_and(|s| s > next), 'h'));
+        }
+        (timeline_to_sim(tl, GESTURE_IDLE_MS), want)
+    }
+}
+
+fn sim_key_name(c: char) -> String {
+    if c == ' ' {
+        "Space".into()
+    } else {
+        c.to_ascii_uppercase().into()
+    }
+}
+
+fn check_overlap_output(cfg: &str, sim: &str, want: &[String]) -> Result<(), String> {
+    let raw = sim_zippy_file(cfg, sim, OVERLAP_CHORDS);
+    let ctx = InvCtx {
+        events: &raw,
+        quiescent: true,
+        step_events: "",
+        prev_text: "",
+        corrective: false,
+    };
+    run_invariants(&capset(&[Cap::OutputKeyState]), &ctx)
+        .map_err(|(id, e)| format!("invariant `{id}` violated: {e}\n  sim: {sim}\n  {cfg}"))?;
+    let got = net_keys(&raw);
+    (got == want)
+        .then_some(())
+        .ok_or_else(|| format!("want {want:?}\n  got {got:?}\n  sim: {sim}\n  {cfg}"))
+}
+
+/// `(tap-hold keys, sim, text with the option at 50, text without it)`.
+const OVERLAP_EXAMPLES: &[(&[char], &str, &str, &str)] = &[
+    (
+        &['o'],
+        "t:500 d:u t:20 d:o t:60 u:o t:3 u:u t:500",
+        "you ",
+        "you ",
+    ),
+    (
+        &[' '],
+        "t:500 d:n t:20 d:spc t:60 u:spc t:3 u:n t:500",
+        "no ",
+        "no ",
+    ),
+    // a tap-hold key first: both presses reach zippy together
+    (
+        &[' '],
+        "t:500 d:spc t:150 d:n t:3 u:spc t:60 u:n t:500",
+        " n",
+        "no ",
+    ),
+    (
+        &[],
+        "t:500 d:t d:h t:30 u:t u:h t:60 d:s t:15 d:n t:15 d:r t:5 u:s t:100 u:n u:r t:500",
+        "these nor ",
+        "these nor ",
+    ),
+    (
+        &[],
+        "t:500 d:lsft t:10 d:o t:20 d:u t:5 u:lsft t:60 u:o u:u t:500",
+        "You ",
+        "You ",
+    ),
+];
+
+#[test]
+fn zippy_overlap_uses_physical_key_times() {
+    let mut failed = Vec::new();
+    for (taphold, sim, on, off) in OVERLAP_EXAMPLES {
+        for (percent, text) in [(Some(50), on), (None, off)] {
+            let want: Vec<String> = text
+                .chars()
+                .map(|c| {
+                    let shift = if c.is_ascii_uppercase() { "S-" } else { "" };
+                    format!("{shift}{}", sim_key_name(c))
+                })
+                .collect();
+            failed.extend(check_overlap_output(&overlap_cfg(taphold, percent), sim, &want).err());
+        }
+    }
+    let mut runner = proptest::test_runner::TestRunner::new(Config {
+        cases: 512,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let random = runner.run(&arb_overlap_case(), |c| {
+        let (sim, want) = c.sim_and_keys();
+        check_overlap_output(&overlap_cfg(&c.taphold, c.min_overlap), &sim, &want)
+            .map_err(TestCaseError::fail)
+    });
+    failed.extend(random.err().map(|e| e.to_string()));
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

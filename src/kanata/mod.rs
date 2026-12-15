@@ -1491,6 +1491,7 @@ impl Kanata {
     fn handle_keystate_changes(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<bool> {
         let layout = self.layout.bm();
         let custom_event = layout.tick();
+        zippy_set_layout_delay(layout.output_delay);
 
         #[cfg(feature = "tcp_server")]
         if self.danger_tcp_allow_keylogging {

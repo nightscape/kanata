@@ -443,6 +443,28 @@ fn reject_invalid_zippy_output_mapping_arity() {
     }
 }
 
+// Example-based: the input space is small enough to check completely.
+#[test]
+#[cfg(feature = "zippychord")]
+fn zippy_chord_min_overlap_is_a_percentage() {
+    let _lk = lock(&CFG_PARSE_LOCK);
+    let zippy_file: HashMap<String, String> = [("zippy.txt".to_owned(), "ab\tab".to_owned())]
+        .into_iter()
+        .collect();
+    let parses = |options: &str| {
+        let cfg = format!("(defsrc)\n(deflayer base)\n(defzippy zippy.txt {options})");
+        new_from_str(&cfg, zippy_file.clone()).is_ok()
+    };
+    for p in 0..=256 {
+        assert_eq!(
+            parses(&format!("chord-min-overlap {p}")),
+            (1..=99).contains(&p),
+            "{p}"
+        );
+    }
+    assert!(!parses("chord-min-overlap 50 chord-min-overlap 50"));
+}
+
 #[test]
 #[cfg(feature = "zippychord")]
 fn zippy_change_config_validated_at_parse() {

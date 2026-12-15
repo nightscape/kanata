@@ -7034,6 +7034,7 @@ This configuration enables chorded text expansion.
   on-first-press-chord-deadline $deadline-millis  ;; optional
   followup-chord-deadline       $followup-millis  ;; optional
   idle-reactivate-time          $idle-time-millis ;; optional
+  chord-min-overlap             $overlap-percent  ;; optional
   smart-space                   $smart-space-cfg  ;; optional
   smart-space-punctuation (                       ;; optional
     $punc1 $punc2 ... $puncN)
@@ -7089,6 +7090,29 @@ and any other key is typed normally and disables zippy.
 Once this configured number of milliseconds passes with no key press or release,
 zippy will be re-enabled from being temporarily disabled.
 A press while zippy waits to re-enable restarts the wait.
+
+| `$overlap-percent`
+| Integer from 1 to 99.
+A chord of two or more keys activates only after all of its keys
+have been held together for at least this percentage
+of the time since its first key press.
+For example, with `50` and 20 ms between the first and the last press,
+the keys must stay held for 20 ms after the last press.
+If a key of the chord is released earlier,
+or if another key is pressed that cannot extend it to a longer chord,
+the keys count as normal typing.
+This separates chords from typing with rollover,
+which makes a short `idle-reactivate-time` more practical.
+Higher values accept fewer accidental chords but activate later.
++
+The percentage is in addition to the deadlines:
+the last key must still arrive before the deadline,
+but the overlap can be reached after it.
+Single-key chords and single-key followups are not affected.
+A key that the layout holds back, such as a `tap-hold` key,
+counts from its physical press,
+but the chord cannot activate before that key has resolved.
+When unset, a chord does not wait for an overlap.
 
 | `$smart-space-cfg`
 | Determines the smart space behaviour.

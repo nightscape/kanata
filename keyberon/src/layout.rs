@@ -102,6 +102,9 @@ where
         ArrayDeque<WaitingState<'a, T>, EXTRA_WAITING_LEN, arraydeque::behavior::Wrapping>,
     pub tap_dance_eager: Option<TapDanceEagerState<'a, T>>,
     pub queue: Queue,
+    /// Extra ticks between the key event handled by the latest [Layout::tick] and that tick,
+    /// because a pending decision held the event back.
+    pub output_delay: u16,
     pub oneshot: OneShotState,
     pub keys_to_suppress_for_one_cycle: Vec<KeyCode, 8>,
     pub last_press_tracker: LastPressTracker,
@@ -1256,6 +1259,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             extra_waiting: ArrayDeque::new(),
             tap_dance_eager: None,
             queue: ArrayDeque::new(),
+            output_delay: 0,
             oneshot: OneShotState {
                 timeout: 0,
                 end_config: OneShotEndConfig::EndOnFirstPress,
@@ -1517,6 +1521,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
     }
 
     fn tick_layout(&mut self) -> CustomEvent<'a, T> {
+        self.output_delay = 0;
         // Eagerly process released queued custom actions
         // then return; other items will be processed later!
         if let Some(released_custom_event) = self.custom_event_release_queue.pop_front() {
@@ -1751,6 +1756,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
     }
     fn dequeue(&mut self, queue: Queued) -> CustomEvent<'a, T> {
         use Event::*;
+        self.output_delay = queue.since.saturating_sub(1);
         match queue.event {
             Release(i, j) => {
                 let mut custom = CustomEvent::NoEvent;
@@ -1929,6 +1935,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
         layer_stack: &mut (impl Iterator<Item = u16> + Clone), // used to resolve Trans action
         custom_activation_count: &mut u8,
     ) -> CustomEvent<'a, T> {
+        self.output_delay = delay.saturating_sub(1);
         let mut action = action;
         if let Trans = action {
             action = self.resolve_coord(coord, layer_stack);

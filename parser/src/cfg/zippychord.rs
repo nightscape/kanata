@@ -374,6 +374,11 @@ mod inner {
         /// back to `zch_cfg_ticks_chord_deadline`, preserving prior behaviour.
         pub zch_cfg_ticks_followup_deadline: u16,
 
+        /// A chord of several keys activates only once the time since its last press is at least
+        /// this percentage (1-99) of the time since its first press. `None` activates it without
+        /// that condition.
+        pub zch_cfg_min_overlap: Option<u8>,
+
         /// User configuration for smart space. See `pub enum ZchSmartSpaceCfg`.
         pub zch_cfg_smart_space: ZchSmartSpaceCfg,
 
@@ -390,6 +395,7 @@ mod inner {
                 zch_cfg_ticks_wait_enable: 500,
                 zch_cfg_ticks_chord_deadline: 500,
                 zch_cfg_ticks_followup_deadline: 500,
+                zch_cfg_min_overlap: None,
                 zch_cfg_smart_space: ZchSmartSpaceCfg::Disabled,
                 zch_cfg_suppress_space: ZchSuppressSpaceCfg::Disabled,
                 zch_cfg_smart_space_punctuation: {
@@ -515,6 +521,7 @@ mod inner {
         const IDLE_REACTIVATE_TIME: &str = "idle-reactivate-time";
         const CHORD_DEADLINE: &str = "on-first-press-chord-deadline";
         const FOLLOWUP_DEADLINE: &str = "followup-chord-deadline";
+        const MIN_OVERLAP: &str = "chord-min-overlap";
         const SMART_SPACE: &str = "smart-space";
         const SMART_SPACE_PUNCTUATION: &str = "smart-space-punctuation";
         const SUPPRESS_SPACE: &str = "suppress-space";
@@ -525,6 +532,7 @@ mod inner {
         let mut key_name_mappings_seen = false;
         let mut chord_deadline_seen = false;
         let mut followup_deadline_seen = false;
+        let mut min_overlap_seen = false;
         let mut smart_space_seen = false;
         let mut smart_space_punctuation_seen = false;
         let mut suppress_space_seen = false;
@@ -576,6 +584,18 @@ mod inner {
                     followup_deadline_seen = true;
                     config.zch_cfg_ticks_followup_deadline =
                         parse_u16(config_value, s, FOLLOWUP_DEADLINE)?;
+                }
+
+                MIN_OVERLAP => {
+                    if min_overlap_seen {
+                        bail_expr!(
+                            config_name,
+                            "This is the 2nd instance; it can only be defined once"
+                        );
+                    }
+                    min_overlap_seen = true;
+                    config.zch_cfg_min_overlap =
+                        Some(parse_u8_with_range(config_value, s, MIN_OVERLAP, 1, 99)?);
                 }
 
                 SMART_SPACE => {
